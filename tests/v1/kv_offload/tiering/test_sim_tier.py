@@ -274,7 +274,7 @@ class TestQueueBalancing:
             n_read_threads=2,
             n_write_threads=2,
             enable_queue_balancing=enable,
-            prefill_ratio=prefill_ratio,
+            ratio_init=prefill_ratio,
         )
 
     def _fill_load_queue(self, tier: SimulatedTierManager, count: int):

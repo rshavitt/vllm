@@ -11,6 +11,7 @@ real storage latency for lookups, reads, and writes.
 import functools
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar
 
@@ -44,6 +45,15 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Adaptive-ratio bounds (v7): per-update multiplicative factor and ratio range.
+_RATIO_FACTOR_MIN = 0.5
+_RATIO_FACTOR_MAX = 2.0
+_RATIO_MIN = 0.05
+_RATIO_MAX = 20.0
+
+_PATH_PREFILL = "prefill"
+_PATH_LOAD = "load"
+
 
 class SimAsyncLookupManager(AsyncLookupManager):
     """Async lookup manager for SimulatedTierManager."""
@@ -75,12 +85,14 @@ class SimAsyncLookupManager(AsyncLookupManager):
                 logger.info(
                     "SimulatedTierManager stats: "
                     "total_lookups=%d, storage_hits=%d (%.1f%%), "
-                    "forced_prefill=%d (%.1f%%)",
+                    "forced_prefill=%d (%.1f%%), "
+                    "prefill_ratio=%.2f",
                     s_total,
                     s_hits,
                     s_hit_pct,
                     s_prefill,
                     s_pfx_pct,
+                    self._tier._prefill_ratio,
                 )
 
             if self._tier._enable_queue_balancing and stored_count > 0:
@@ -101,6 +113,9 @@ class SimAsyncLookupManager(AsyncLookupManager):
                         + request_blocks
                     )
                     self._tier._forced_prefill_blocks += stored_count
+                    self._tier._req_path.setdefault(
+                        req_context.req_id, (_PATH_PREFILL, time.monotonic())
+                    )
                     logger.info(
                         "Queue balancing: forcing prefill for req %s "
                         "(%d blocks). prefill_q=%d, load_q=%d",
@@ -110,6 +125,10 @@ class SimAsyncLookupManager(AsyncLookupManager):
                         load_queue_len,
                     )
                     return [False] * request_blocks
+
+                self._tier._req_path.setdefault(
+                    req_context.req_id, (_PATH_LOAD, time.monotonic())
+                )
 
             return hits
 
@@ -138,7 +157,9 @@ class SimulatedTierManager(SecondaryTierManager):
         n_read_threads: int = 16,
         n_write_threads: int = 16,
         enable_queue_balancing: bool = True,
-        prefill_ratio: float = 1.0,
+        ratio_init: float = 1.0,
+        ratio_update_interval_s: float = 1.0,
+        ratio_window_n: int = 10,
     ):
         super().__init__(offloading_spec, primary_kv_view, tier_type)
 
@@ -159,7 +180,20 @@ class SimulatedTierManager(SecondaryTierManager):
         self._stored_keys_lock = threading.Lock()
 
         self._enable_queue_balancing = enable_queue_balancing
-        self._prefill_ratio = prefill_ratio
+        self._prefill_ratio: float = float(ratio_init)
+        self._ratio_update_interval_s = ratio_update_interval_s
+        self._ratio_window_n = int(ratio_window_n)
+        # req_id -> (path, routing decision time); set in batch_lookup.
+        self._req_path: dict[str, tuple[str, float]] = {}
+        # Finish times (routing decision -> request finished) of the last
+        # ratio_window_n requests on each path.
+        self._finish_times: dict[str, deque[float]] = {
+            _PATH_PREFILL: deque(maxlen=self._ratio_window_n),
+            _PATH_LOAD: deque(maxlen=self._ratio_window_n),
+        }
+        # Requests finished on each path since the last ratio update.
+        self._new_samples: dict[str, int] = {_PATH_PREFILL: 0, _PATH_LOAD: 0}
+        self._last_ratio_update: float = time.monotonic()
         self._prefill_queue_blocks: int = 0
         self._req_prefill_blocks: dict[str, int] = {}
         self._reqs_with_pending_loads: set[str] = set()
@@ -188,7 +222,8 @@ class SimulatedTierManager(SecondaryTierManager):
             "SimulatedTierManager initialized: lookup=%.1fms, "
             "read_bw=%.1f MB/s, write_bw=%.1f MB/s, "
             "read_overhead=%.1fms, write_overhead=%.1fms, "
-            "threads=%d+%d, queue_balancing=%s, prefill_ratio=%.2f",
+            "threads=%d+%d, queue_balancing=%s, ratio_init=%.2f, "
+            "ratio_update_interval_s=%.1f, ratio_window_n=%d",
             lookup_delay_ms,
             read_bandwidth_mb_s,
             write_bandwidth_mb_s,
@@ -197,7 +232,9 @@ class SimulatedTierManager(SecondaryTierManager):
             n_read_threads,
             n_write_threads,
             enable_queue_balancing,
-            prefill_ratio,
+            ratio_init,
+            ratio_update_interval_s,
+            self._ratio_window_n,
         )
 
     @override
@@ -281,6 +318,8 @@ class SimulatedTierManager(SecondaryTierManager):
                 else:
                     self._req_pending_load_jobs[req_id] = remaining
             results.append(JobResult(job_id=job_id, success=success))
+        if self._enable_queue_balancing:
+            self._maybe_update_ratio()
         return results
 
     @override
@@ -293,11 +332,53 @@ class SimulatedTierManager(SecondaryTierManager):
     def drain_jobs(self) -> None:
         self._pool.wait_idle()
 
+    def _maybe_update_ratio(self) -> None:
+        now = time.monotonic()
+        if now - self._last_ratio_update < self._ratio_update_interval_s:
+            return
+        self._last_ratio_update = now
+
+        with self._stored_keys_lock:
+            n_prefill = self._new_samples[_PATH_PREFILL]
+            n_load = self._new_samples[_PATH_LOAD]
+            # Hold the ratio unless both paths produced fresh samples.
+            if n_prefill == 0 or n_load == 0:
+                return
+            prefill_times = self._finish_times[_PATH_PREFILL]
+            load_times = self._finish_times[_PATH_LOAD]
+            t_prefill = sum(prefill_times) / len(prefill_times)
+            t_load = sum(load_times) / len(load_times)
+            self._new_samples[_PATH_PREFILL] = 0
+            self._new_samples[_PATH_LOAD] = 0
+
+            old = self._prefill_ratio
+            if t_prefill > 0:
+                factor = min(
+                    max(t_load / t_prefill, _RATIO_FACTOR_MIN), _RATIO_FACTOR_MAX
+                )
+                self._prefill_ratio = min(max(old * factor, _RATIO_MIN), _RATIO_MAX)
+
+        logger.info(
+            "Adaptive ratio: %.2f -> %.2f (T_prefill=%.3fs, T_load=%.3fs, "
+            "n_prefill=%d, n_load=%d)",
+            old,
+            self._prefill_ratio,
+            t_prefill,
+            t_load,
+            n_prefill,
+            n_load,
+        )
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
         self._reqs_with_pending_loads.discard(req_context.req_id)
         self._req_pending_load_jobs.pop(req_context.req_id, None)
         with self._stored_keys_lock:
+            path_info = self._req_path.pop(req_context.req_id, None)
+            if path_info is not None:
+                path, t_decision = path_info
+                self._finish_times[path].append(time.monotonic() - t_decision)
+                self._new_samples[path] += 1
             prefill_blocks = self._req_prefill_blocks.pop(req_context.req_id, 0)
             if prefill_blocks:
                 self._prefill_queue_blocks -= prefill_blocks
@@ -319,12 +400,14 @@ class SimulatedTierManager(SecondaryTierManager):
         logger.info(
             "SimulatedTierManager stats: "
             "total_lookups=%d, storage_hits=%d (%.1f%%), "
-            "forced_prefill=%d (%.1f%%)",
+            "forced_prefill=%d (%.1f%%), "
+            "final_prefill_ratio=%.2f",
             total,
             hits,
             hit_pct,
             prefill,
             prefill_pct,
+            self._prefill_ratio,
         )
         self._lookup_manager.shutdown()
         self._pool.shutdown(wait=True)
