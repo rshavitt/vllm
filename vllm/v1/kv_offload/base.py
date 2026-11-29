@@ -49,6 +49,8 @@ def get_offload_group_idx(key: OffloadKey) -> int:
 class ReqContext:
     req_id: str
     kv_transfer_params: dict[str, Any] | None = None
+    # Wall-clock (time.time()) arrival of the request at the engine.
+    arrival_time: float | None = None
 
 
 class LookupResult(Enum):

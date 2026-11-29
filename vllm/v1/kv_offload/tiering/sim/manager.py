@@ -11,7 +11,6 @@ real storage latency for lookups, reads, and writes.
 import functools
 import threading
 import time
-from collections import deque
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar
 
@@ -45,12 +44,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Adaptive-ratio bounds (v8): per-update multiplicative factor and ratio range.
-# The ratio is the prefill:load split of routed requests (odds), so the
-# prefill fraction is ratio / (1 + ratio): [0.02, 50] -> ~2% .. ~98% prefill.
-# Both ends stay open so each path keeps producing finish-time samples.
-_RATIO_FACTOR_MIN = 0.5
-_RATIO_FACTOR_MAX = 2.0
+# Adaptive ratio (v8). The ratio is the prefill:load split of routed requests
+# (odds), so the prefill fraction is ratio / (1 + ratio): [0.02, 50] -> ~2% ..
+# ~98% prefill. It is tuned by hill climbing on the mean end-to-end latency per
+# prompt block of all finished requests: each window it moves by _RATIO_STEP
+# (or 1/_RATIO_STEP), keeping its direction while latency improves and
+# reversing when it gets worse.
+_RATIO_STEP = 1.25
 _RATIO_MIN = 0.02
 _RATIO_MAX = 50.0
 
@@ -76,6 +76,10 @@ class SimAsyncLookupManager(AsyncLookupManager):
             request_blocks = len(keys)
 
             self._tier._total_lookup_blocks += request_blocks
+            req_blocks = self._tier._req_blocks
+            req_blocks[req_context.req_id] = max(
+                req_blocks.get(req_context.req_id, 0), request_blocks
+            )
             self._tier._storage_hit_blocks += stored_count
             self._tier._lookup_call_count += 1
 
@@ -163,8 +167,8 @@ class SimulatedTierManager(SecondaryTierManager):
         n_write_threads: int = 16,
         enable_queue_balancing: bool = True,
         ratio_init: float = 1.0,
-        ratio_update_interval_s: float = 1.0,
-        ratio_window_n: int = 10,
+        ratio_update_interval_s: float = 3.0,
+        ratio_min_samples: int = 20,
     ):
         super().__init__(offloading_spec, primary_kv_view, tier_type)
 
@@ -187,17 +191,23 @@ class SimulatedTierManager(SecondaryTierManager):
         self._enable_queue_balancing = enable_queue_balancing
         self._prefill_ratio: float = float(ratio_init)
         self._ratio_update_interval_s = ratio_update_interval_s
-        self._ratio_window_n = int(ratio_window_n)
+        self._ratio_min_samples = int(ratio_min_samples)
         # req_id -> (path, routing decision time); set in batch_lookup.
         self._req_path: dict[str, tuple[str, float]] = {}
-        # Finish times (routing decision -> request finished) of the last
-        # ratio_window_n requests on each path.
-        self._finish_times: dict[str, deque[float]] = {
-            _PATH_PREFILL: deque(maxlen=self._ratio_window_n),
-            _PATH_LOAD: deque(maxlen=self._ratio_window_n),
+        # req_id -> prompt blocks seen at lookup (normalizes latency).
+        self._req_blocks: dict[str, int] = {}
+        # Current window: all finished requests (latency sum, block sum,
+        # count) plus per-path latencies for diagnostics.
+        self._win_latency_sum: float = 0.0
+        self._win_blocks: int = 0
+        self._win_n: int = 0
+        self._win_path_latency: dict[str, list[float]] = {
+            _PATH_PREFILL: [],
+            _PATH_LOAD: [],
         }
-        # Requests finished on each path since the last ratio update.
-        self._new_samples: dict[str, int] = {_PATH_PREFILL: 0, _PATH_LOAD: 0}
+        # Hill-climbing state.
+        self._j_prev: float | None = None
+        self._climb_dir: int = 1
         self._last_ratio_update: float = time.monotonic()
         # Credit accumulator for the deterministic prefill/load split.
         self._route_credit: float = 0.0
@@ -230,7 +240,7 @@ class SimulatedTierManager(SecondaryTierManager):
             "read_bw=%.1f MB/s, write_bw=%.1f MB/s, "
             "read_overhead=%.1fms, write_overhead=%.1fms, "
             "threads=%d+%d, queue_balancing=%s, ratio_init=%.2f, "
-            "ratio_update_interval_s=%.1f, ratio_window_n=%d",
+            "ratio_update_interval_s=%.1f, ratio_min_samples=%d",
             lookup_delay_ms,
             read_bandwidth_mb_s,
             write_bandwidth_mb_s,
@@ -241,7 +251,7 @@ class SimulatedTierManager(SecondaryTierManager):
             enable_queue_balancing,
             ratio_init,
             ratio_update_interval_s,
-            self._ratio_window_n,
+            self._ratio_min_samples,
         )
 
     @override
@@ -343,35 +353,55 @@ class SimulatedTierManager(SecondaryTierManager):
         now = time.monotonic()
         if now - self._last_ratio_update < self._ratio_update_interval_s:
             return
-        self._last_ratio_update = now
 
         with self._stored_keys_lock:
-            n_prefill = self._new_samples[_PATH_PREFILL]
-            n_load = self._new_samples[_PATH_LOAD]
-            # Hold the ratio unless both paths produced fresh samples.
-            if n_prefill == 0 or n_load == 0:
+            n = self._win_n
+            # Keep accumulating until the window has enough finished requests.
+            if n < self._ratio_min_samples or self._win_blocks == 0:
                 return
-            prefill_times = self._finish_times[_PATH_PREFILL]
-            load_times = self._finish_times[_PATH_LOAD]
-            t_prefill = sum(prefill_times) / len(prefill_times)
-            t_load = sum(load_times) / len(load_times)
-            self._new_samples[_PATH_PREFILL] = 0
-            self._new_samples[_PATH_LOAD] = 0
+            self._last_ratio_update = now
+
+            j = self._win_latency_sum / self._win_blocks
+            lat_p = self._win_path_latency[_PATH_PREFILL]
+            lat_l = self._win_path_latency[_PATH_LOAD]
+            t_prefill = sum(lat_p) / len(lat_p) if lat_p else 0.0
+            t_load = sum(lat_l) / len(lat_l) if lat_l else 0.0
+            n_prefill, n_load = len(lat_p), len(lat_l)
+
+            j_prev = self._j_prev
+            if j_prev is None:
+                # First move: head toward the path that finishes faster.
+                if lat_p and lat_l and t_load < t_prefill:
+                    self._climb_dir = -1
+                else:
+                    self._climb_dir = 1
+            elif j > j_prev:
+                # The last move made latency worse: reverse.
+                self._climb_dir = -self._climb_dir
+            self._j_prev = j
 
             old = self._prefill_ratio
-            if t_prefill > 0:
-                factor = min(
-                    max(t_load / t_prefill, _RATIO_FACTOR_MIN), _RATIO_FACTOR_MAX
-                )
-                self._prefill_ratio = min(max(old * factor, _RATIO_MIN), _RATIO_MAX)
+            self._prefill_ratio = min(
+                max(old * (_RATIO_STEP**self._climb_dir), _RATIO_MIN), _RATIO_MAX
+            )
+
+            self._win_latency_sum = 0.0
+            self._win_blocks = 0
+            self._win_n = 0
+            self._win_path_latency = {_PATH_PREFILL: [], _PATH_LOAD: []}
 
         logger.info(
             "Adaptive ratio: %.2f -> %.2f (T_prefill=%.3fs, T_load=%.3fs, "
-            "n_prefill=%d, n_load=%d, prefill_fraction=%.3f)",
+            "J=%.5fs/blk, J_prev=%s, dir=%+d, n=%d, n_prefill=%d, n_load=%d, "
+            "prefill_fraction=%.3f)",
             old,
             self._prefill_ratio,
             t_prefill,
             t_load,
+            j,
+            f"{j_prev:.5f}" if j_prev is not None else "none",
+            self._climb_dir,
+            n,
             n_prefill,
             n_load,
             self._prefill_ratio / (1.0 + self._prefill_ratio),
@@ -383,10 +413,15 @@ class SimulatedTierManager(SecondaryTierManager):
         self._req_pending_load_jobs.pop(req_context.req_id, None)
         with self._stored_keys_lock:
             path_info = self._req_path.pop(req_context.req_id, None)
-            if path_info is not None:
-                path, t_decision = path_info
-                self._finish_times[path].append(time.monotonic() - t_decision)
-                self._new_samples[path] += 1
+            blocks = self._req_blocks.pop(req_context.req_id, 0)
+            arrival = req_context.arrival_time
+            if arrival is not None and blocks > 0:
+                latency = time.time() - arrival
+                self._win_latency_sum += latency
+                self._win_blocks += blocks
+                self._win_n += 1
+                if path_info is not None:
+                    self._win_path_latency[path_info[0]].append(latency)
             prefill_blocks = self._req_prefill_blocks.pop(req_context.req_id, 0)
             if prefill_blocks:
                 self._prefill_queue_blocks -= prefill_blocks

@@ -352,6 +352,7 @@ def _create_req_context(req: Request) -> ReqContext:
     return ReqContext(
         req_id=req.request_id,
         kv_transfer_params=req.kv_transfer_params,
+        arrival_time=req.arrival_time,
     )
 
 
