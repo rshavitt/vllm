@@ -45,11 +45,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Adaptive-ratio bounds (v7): per-update multiplicative factor and ratio range.
+# Adaptive-ratio bounds (v8): per-update multiplicative factor and ratio range.
+# The ratio is the prefill:load split of routed requests (odds), so the
+# prefill fraction is ratio / (1 + ratio): [0.02, 50] -> ~2% .. ~98% prefill.
+# Both ends stay open so each path keeps producing finish-time samples.
 _RATIO_FACTOR_MIN = 0.5
 _RATIO_FACTOR_MAX = 2.0
-_RATIO_MIN = 0.05
-_RATIO_MAX = 20.0
+_RATIO_MIN = 0.02
+_RATIO_MAX = 50.0
 
 _PATH_PREFILL = "prefill"
 _PATH_LOAD = "load"
@@ -96,39 +99,41 @@ class SimAsyncLookupManager(AsyncLookupManager):
                 )
 
             if self._tier._enable_queue_balancing and stored_count > 0:
-                load_queue_len = len(self._tier._pool._load_q)
-                # Only count prefill blocks from requests that have
-                # no pending loads — blocked requests can't prefill.
-                prefill_len = sum(
-                    blks
-                    for rid, blks in self._tier._req_prefill_blocks.items()
-                    if rid not in self._tier._reqs_with_pending_loads
-                )
+                tier = self._tier
+                prior = tier._req_path.get(req_context.req_id)
+                if prior is not None:
+                    # Sticky routing: a request re-looked-up keeps its path.
+                    path = prior[0]
+                else:
+                    # Deterministic split: send ratio/(1+ratio) of routed
+                    # requests to prefill via a credit accumulator.
+                    tier._route_credit += tier._prefill_ratio / (
+                        1.0 + tier._prefill_ratio
+                    )
+                    if tier._route_credit >= 1.0:
+                        tier._route_credit -= 1.0
+                        path = _PATH_PREFILL
+                    else:
+                        path = _PATH_LOAD
+                    tier._req_path[req_context.req_id] = (path, time.monotonic())
 
-                prefill_target = load_queue_len * self._tier._prefill_ratio
-                if prefill_len + request_blocks < prefill_target:
-                    self._tier._prefill_queue_blocks += request_blocks
-                    self._tier._req_prefill_blocks[req_context.req_id] = (
-                        self._tier._req_prefill_blocks.get(req_context.req_id, 0)
-                        + request_blocks
-                    )
-                    self._tier._forced_prefill_blocks += stored_count
-                    self._tier._req_path.setdefault(
-                        req_context.req_id, (_PATH_PREFILL, time.monotonic())
-                    )
-                    logger.info(
-                        "Queue balancing: forcing prefill for req %s "
-                        "(%d blocks). prefill_q=%d, load_q=%d",
-                        req_context.req_id,
-                        request_blocks,
-                        prefill_len + request_blocks,
-                        load_queue_len,
-                    )
+                if path == _PATH_PREFILL:
+                    if prior is None:
+                        tier._prefill_queue_blocks += request_blocks
+                        tier._req_prefill_blocks[req_context.req_id] = (
+                            tier._req_prefill_blocks.get(req_context.req_id, 0)
+                            + request_blocks
+                        )
+                        tier._forced_prefill_blocks += stored_count
+                        logger.info(
+                            "Queue balancing: forcing prefill for req %s "
+                            "(%d blocks). ratio=%.2f, load_q=%d",
+                            req_context.req_id,
+                            request_blocks,
+                            tier._prefill_ratio,
+                            len(tier._pool._load_q),
+                        )
                     return [False] * request_blocks
-
-                self._tier._req_path.setdefault(
-                    req_context.req_id, (_PATH_LOAD, time.monotonic())
-                )
 
             return hits
 
@@ -194,6 +199,8 @@ class SimulatedTierManager(SecondaryTierManager):
         # Requests finished on each path since the last ratio update.
         self._new_samples: dict[str, int] = {_PATH_PREFILL: 0, _PATH_LOAD: 0}
         self._last_ratio_update: float = time.monotonic()
+        # Credit accumulator for the deterministic prefill/load split.
+        self._route_credit: float = 0.0
         self._prefill_queue_blocks: int = 0
         self._req_prefill_blocks: dict[str, int] = {}
         self._reqs_with_pending_loads: set[str] = set()
@@ -360,13 +367,14 @@ class SimulatedTierManager(SecondaryTierManager):
 
         logger.info(
             "Adaptive ratio: %.2f -> %.2f (T_prefill=%.3fs, T_load=%.3fs, "
-            "n_prefill=%d, n_load=%d)",
+            "n_prefill=%d, n_load=%d, prefill_fraction=%.3f)",
             old,
             self._prefill_ratio,
             t_prefill,
             t_load,
             n_prefill,
             n_load,
+            self._prefill_ratio / (1.0 + self._prefill_ratio),
         )
 
     def on_request_finished(self, req_context: ReqContext) -> None:
