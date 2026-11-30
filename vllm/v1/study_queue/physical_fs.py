@@ -386,3 +386,26 @@ def observed_batch_write(native,paths,view,offsets,block_size,o_direct,*,job_id)
     else:
         emit('physical_fs_write_complete',job_id=job_id,blocks=len(paths),logical_bytes=len(paths)*block_size)
     return result
+
+
+# --- sim tier feed (sim-tier-31-codeplete-v724) ---------------------------------
+# The ported SimulatedTierManager (tiering/sim/manager.py) has no native read. It
+# calls these two hooks once per load job: at the first block's start and at the
+# last block's end. They do the same accounting as observed_batch_read: the trace
+# events, the in-flight count, and track_read_rate with the reads in flight at
+# completion. Pacing is done by the sim tier's own BandwidthLimiter, so the
+# QBENCH_FS_*_LIMIT_* knobs do not apply.
+def sim_read_started(request_id, job_id, nbytes):
+    phase(request_id, 'fs_reading', job_id=job_id)
+    emit('physical_fs_read_started', request_id=request_id, job_id=job_id, logical_bytes=nbytes)
+    with _rate_lock:
+        _inflight[0] += 1
+    return _time.monotonic()
+
+
+def sim_read_finished(request_id, job_id, nbytes, t0):
+    with _rate_lock:
+        _conc = _inflight[0]          # reads in flight at this completion, incl. this one
+        _inflight[0] -= 1
+    emit('physical_fs_read_complete', request_id=request_id, job_id=job_id, logical_bytes=nbytes, inflight=_conc)
+    track_read_rate(nbytes, _time.monotonic() - t0, inflight=_conc)
