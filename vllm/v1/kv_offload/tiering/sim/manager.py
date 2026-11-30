@@ -9,6 +9,7 @@ real storage latency for lookups, reads, and writes.
 """
 
 import functools
+import math
 import threading
 import time
 from collections.abc import Iterable
@@ -44,13 +45,21 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Adaptive ratio (v8). The ratio is the prefill:load split of routed requests
+# Adaptive ratio (v9). The ratio is the prefill:load split of routed requests
 # (odds), so the prefill fraction is ratio / (1 + ratio): [0.02, 50] -> ~2% ..
 # ~98% prefill. It is tuned by hill climbing on the mean end-to-end latency per
-# prompt block of all finished requests: each window it moves by _RATIO_STEP
-# (or 1/_RATIO_STEP), keeping its direction while latency improves and
-# reversing when it gets worse.
-_RATIO_STEP = 1.25
+# prompt block of all finished requests: each window it moves by a factor of
+# step (or 1/step), keeping its direction while latency improves and reversing
+# when it gets worse.
+# Adaptive step (v9): in log space the step grows by _STEP_GROW on every move
+# in the same direction (up to _STEP_MAX) and shrinks by _STEP_SHRINK on every
+# reversal (down to _STEP_MIN), so the climber travels fast along a consistent
+# gradient and settles when it oscillates around the optimum.
+_STEP_INIT = 1.25
+_STEP_MIN = 1.05
+_STEP_MAX = 2.0
+_STEP_GROW = 1.6
+_STEP_SHRINK = 0.5
 _RATIO_MIN = 0.02
 _RATIO_MAX = 50.0
 
@@ -208,6 +217,8 @@ class SimulatedTierManager(SecondaryTierManager):
         # Hill-climbing state.
         self._j_prev: float | None = None
         self._climb_dir: int = 1
+        # Current step size in log space (multiplicative factor = exp(step)).
+        self._climb_step: float = math.log(_STEP_INIT)
         self._last_ratio_update: float = time.monotonic()
         # Credit accumulator for the deterministic prefill/load split.
         self._route_credit: float = 0.0
@@ -376,13 +387,25 @@ class SimulatedTierManager(SecondaryTierManager):
                 else:
                     self._climb_dir = 1
             elif j > j_prev:
-                # The last move made latency worse: reverse.
+                # The last move made latency worse: reverse and shrink.
                 self._climb_dir = -self._climb_dir
+                self._climb_step = max(
+                    self._climb_step * _STEP_SHRINK, math.log(_STEP_MIN)
+                )
+            else:
+                # The last move helped: keep going and grow.
+                self._climb_step = min(
+                    self._climb_step * _STEP_GROW, math.log(_STEP_MAX)
+                )
             self._j_prev = j
 
             old = self._prefill_ratio
             self._prefill_ratio = min(
-                max(old * (_RATIO_STEP**self._climb_dir), _RATIO_MIN), _RATIO_MAX
+                max(
+                    old * math.exp(self._climb_dir * self._climb_step),
+                    _RATIO_MIN,
+                ),
+                _RATIO_MAX,
             )
 
             self._win_latency_sum = 0.0
@@ -392,8 +415,8 @@ class SimulatedTierManager(SecondaryTierManager):
 
         logger.info(
             "Adaptive ratio: %.2f -> %.2f (T_prefill=%.3fs, T_load=%.3fs, "
-            "J=%.5fs/blk, J_prev=%s, dir=%+d, n=%d, n_prefill=%d, n_load=%d, "
-            "prefill_fraction=%.3f)",
+            "J=%.5fs/blk, J_prev=%s, dir=%+d, step=x%.3f, n=%d, n_prefill=%d, "
+            "n_load=%d, prefill_fraction=%.3f)",
             old,
             self._prefill_ratio,
             t_prefill,
@@ -401,6 +424,7 @@ class SimulatedTierManager(SecondaryTierManager):
             j,
             f"{j_prev:.5f}" if j_prev is not None else "none",
             self._climb_dir,
+            math.exp(self._climb_step),
             n,
             n_prefill,
             n_load,
