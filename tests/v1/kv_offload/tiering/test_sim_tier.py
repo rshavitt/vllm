@@ -28,7 +28,9 @@ from vllm.v1.kv_offload.tiering.base import JobMetadata
 from vllm.v1.kv_offload.tiering.sim.manager import SimulatedTierManager
 
 _CTX = ReqContext(req_id="test-sim")
+_TPB = 16
 _MOCK_SPEC = MagicMock()
+_MOCK_SPEC.tokens_per_block = (_TPB,)
 _NUM_BLOCKS = 8
 _BLOCK_BYTES = 64
 
@@ -62,13 +64,15 @@ def _to_key(i: int) -> bytes:
     return make_offload_key(str(i).encode(), 0)
 
 
-def _make_job(job_id: int, block_ids: list[int]) -> JobMetadata:
+def _make_job(
+    job_id: int, block_ids: list[int], req_context: ReqContext = _CTX
+) -> JobMetadata:
     return JobMetadata(
         job_id=job_id,
         keys=[_to_key(bid) for bid in block_ids],
         block_ids=np.array(block_ids, dtype=np.int64),
         is_promotion=False,
-        req_context=_CTX,
+        req_context=req_context,
     )
 
 
@@ -265,7 +269,11 @@ class TestDelays:
 
 class TestQueueBalancing:
     def _make_balancing_tier(
-        self, enable: bool = True, prefill_ratio: float = 1.0
+        self,
+        enable: bool = True,
+        prefill_ratio: float = 1.0,
+        interval_s: float = 3600.0,
+        alpha: float = 1.0,
     ) -> SimulatedTierManager:
         return SimulatedTierManager(
             offloading_spec=_MOCK_SPEC,
@@ -275,60 +283,234 @@ class TestQueueBalancing:
             n_write_threads=2,
             enable_queue_balancing=enable,
             ratio_init=prefill_ratio,
+            ratio_update_interval_s=interval_s,
+            ratio_smoothing_alpha=alpha,
         )
 
-    def _fill_load_queue(self, tier: SimulatedTierManager, count: int):
-        """Add no-op tasks to the load queue to simulate backlog."""
-        from vllm.v1.kv_offload.tiering.fs.thread_pool import JobState
+    @staticmethod
+    def _lookup(
+        tier: SimulatedTierManager, req_id: str, block_ids: list[int]
+    ) -> list[bool]:
+        keys = [_to_key(i) for i in block_ids]
+        return list(tier._lookup_manager.batch_lookup(keys, ReqContext(req_id)))
 
-        with tier._pool._condition:
-            for _ in range(count):
-                tier._pool._load_q.append((lambda: None, JobState(-1, 1)))
+    @staticmethod
+    def _prefill_done(tier: SimulatedTierManager, *req_ids: str) -> None:
+        tier.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=(), prefill_done_req_ids=req_ids
+            )
+        )
 
-    def test_forces_prefill_when_load_queue_larger(self):
-        t = self._make_balancing_tier(enable=True)
+    def test_ratio_split_routes_and_is_sticky(self):
+        # ratio=1 -> every second routed request is forced to prefill.
+        t = self._make_balancing_tier(prefill_ratio=1.0)
         try:
             t._stored_keys = {_to_key(i) for i in range(4)}
-            self._fill_load_queue(t, 20)
-
-            keys = [_to_key(i) for i in range(4)]
-            ctx = ReqContext(req_id="bal-1")
-            results = list(t._lookup_manager.batch_lookup(keys, ctx))
-
-            assert results == [False, False, False, False]
-            assert t._prefill_queue_blocks == 4
-            assert t._req_prefill_blocks["bal-1"] == 4
+            assert self._lookup(t, "r1", [0, 1, 2, 3]) == [True] * 4
+            assert self._lookup(t, "r2", [0, 1, 2, 3]) == [False] * 4
+            assert self._lookup(t, "r1", [0, 1, 2, 3]) == [True] * 4
+            assert self._lookup(t, "r2", [0, 1, 2, 3]) == [False] * 4
+            assert t._queue_tokens == {"prefill": 4 * _TPB, "load": 4 * _TPB}
+            assert t._forced_prefill_blocks == 4
+            assert t._routed_since_update == 2
         finally:
             t.shutdown()
 
-    def test_normal_hit_when_queues_balanced(self):
-        t = self._make_balancing_tier(enable=True)
+    def test_pure_miss_enters_prefill_queue(self):
+        t = self._make_balancing_tier()
         try:
-            t._stored_keys = {_to_key(i) for i in range(4)}
-
-            keys = [_to_key(i) for i in range(4)]
-            ctx = ReqContext(req_id="bal-2")
-            results = list(t._lookup_manager.batch_lookup(keys, ctx))
-
-            assert results == [True, True, True, True]
-            assert t._prefill_queue_blocks == 0
+            assert self._lookup(t, "m", [0, 1]) == [False, False]
+            assert t._req_path["m"] == "prefill"
+            assert t._queue_tokens["prefill"] == 2 * _TPB
+            # Pure misses are not routing decisions, so they can't trigger nudges.
+            assert t._routed_since_update == 0
         finally:
             t.shutdown()
 
-    def test_prefill_counter_decrements_on_request_finish(self):
-        t = self._make_balancing_tier(enable=True)
+    def test_tokens_ahead_counts_outstanding_requests(self):
+        t = self._make_balancing_tier()
         try:
-            t._stored_keys = {_to_key(i) for i in range(4)}
-            self._fill_load_queue(t, 20)
+            self._lookup(t, "a", [0, 1])
+            self._lookup(t, "b", [2, 3, 4])
+            entry = t._req_queue["b"]
+            assert entry.tokens_ahead == 2 * _TPB
+            assert entry.own_tokens == 3 * _TPB
+        finally:
+            t.shutdown()
 
-            keys = [_to_key(i) for i in range(4)]
-            ctx = ReqContext(req_id="bal-3")
-            list(t._lookup_manager.batch_lookup(keys, ctx))
-            assert t._prefill_queue_blocks == 4
+    def test_prefill_progress_shrinks_tokens_ahead(self):
+        # Chunks already scheduled for prefill are not ahead of a newcomer.
+        t = self._make_balancing_tier()
+        try:
+            self._lookup(t, "a", [0, 1, 2])
+            t.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=[],
+                    preempted_req_ids=(),
+                    prefill_scheduled_tokens={"a": _TPB, "unknown": _TPB},
+                )
+            )
+            assert t._queue_tokens["prefill"] == 2 * _TPB
+            self._lookup(t, "b", [3])
+            assert t._req_queue["b"].tokens_ahead == 2 * _TPB
 
-            t.on_request_finished(ctx)
-            assert t._prefill_queue_blocks == 0
-            assert "bal-3" not in t._req_prefill_blocks
+            self._prefill_done(t, "a")
+            assert t._queue_tokens["prefill"] == _TPB
+        finally:
+            t.shutdown()
+
+    def test_prefill_progress_is_capped_at_own_tokens(self):
+        t = self._make_balancing_tier()
+        try:
+            self._lookup(t, "a", [0])
+            t.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=[],
+                    preempted_req_ids=(),
+                    prefill_scheduled_tokens={"a": 10 * _TPB},
+                )
+            )
+            assert t._queue_tokens["prefill"] == 0
+            self._prefill_done(t, "a")
+            assert t._queue_tokens["prefill"] == 0
+        finally:
+            t.shutdown()
+
+    def test_load_progress_shrinks_tokens_ahead(self):
+        t = self._make_balancing_tier(prefill_ratio=0.02)
+        try:
+            t._stored_keys = {_to_key(i) for i in range(3)}
+            self._lookup(t, "a", [0, 1, 2])
+            # One of three blocks loaded: the request is still in the load
+            # queue, but only its unloaded blocks are ahead of a newcomer.
+            t._load_block_tracked(
+                "a",
+                _to_key(0),
+                t._primary_kv_view,
+                0,
+                t._block_size,
+                t._read_limiter,
+                t._stored_keys,
+                t._stored_keys_lock,
+            )
+            assert t._req_queue["a"].done_tokens == _TPB
+            assert t._queue_tokens["load"] == 2 * _TPB
+            self._lookup(t, "b", [0])
+            assert t._req_queue["b"].tokens_ahead == 2 * _TPB
+        finally:
+            t.shutdown()
+
+    def test_load_done_records_speed_and_enqueues_tail(self):
+        t = self._make_balancing_tier(prefill_ratio=0.02)
+        try:
+            t._stored_keys = {_to_key(i) for i in range(2)}
+            assert self._lookup(t, "l", [0, 1, 2]) == [True, True, False]
+            assert t._queue_tokens["load"] == 2 * _TPB
+
+            t.submit_load(_make_job(7, [0, 1], ReqContext("l")))
+            t.drain_jobs()
+            list(t.get_finished_jobs())
+
+            assert len(t._speeds["load"]) == 1
+            assert t._queue_tokens["load"] == 0
+            tail = t._req_queue["l"]
+            assert tail.path == "prefill"
+            assert tail.own_tokens == _TPB
+
+            self._prefill_done(t, "l")
+            assert len(t._speeds["prefill"]) == 1
+            assert t._queue_tokens["prefill"] == 0
+        finally:
+            t.shutdown()
+
+    def test_prefill_done_records_speed(self):
+        t = self._make_balancing_tier()
+        try:
+            self._lookup(t, "p", [0, 1])
+            time.sleep(0.01)
+            self._prefill_done(t, "p")
+            assert "p" not in t._req_queue
+            [(speed, ahead)] = list(t._speeds["prefill"])
+            assert ahead == 0
+            assert 0 < speed <= 2 * _TPB / 0.01
+        finally:
+            t.shutdown()
+
+    def test_request_finished_records_prefill_but_drops_load(self):
+        t = self._make_balancing_tier(prefill_ratio=0.02)
+        try:
+            t._stored_keys = {_to_key(0)}
+            self._lookup(t, "p", [5])
+            self._lookup(t, "l", [0])
+            t.on_request_finished(ReqContext("p"))
+            t.on_request_finished(ReqContext("l"))
+            assert len(t._speeds["prefill"]) == 1
+            assert len(t._speeds["load"]) == 0
+            assert t._queue_tokens == {"prefill": 0, "load": 0}
+            assert not t._req_queue and not t._req_path
+        finally:
+            t.shutdown()
+
+    def _seed(self, t, prefill: list[float], load: list[float], routed: int = 1):
+        t._speeds["prefill"].extend((s, 0) for s in prefill)
+        t._speeds["load"].extend((s, 0) for s in load)
+        t._new_samples = {"prefill": len(prefill), "load": len(load)}
+        t._routed_since_update = routed
+
+    def test_update_sets_ratio_to_speed_ratio(self):
+        t = self._make_balancing_tier(interval_s=0.0)
+        try:
+            self._seed(t, prefill=[100.0, 300.0], load=[50.0])
+            t._maybe_update_ratio()
+            assert t._prefill_ratio == pytest.approx(4.0)
+            assert t._new_samples == {"prefill": 0, "load": 0}
+        finally:
+            t.shutdown()
+
+    def test_update_smooths_ratio_in_log_space(self):
+        # alpha=0.5 from ratio 1 toward measured 4 -> geometric mean 2.
+        t = self._make_balancing_tier(interval_s=0.0, alpha=0.5)
+        try:
+            self._seed(t, prefill=[200.0], load=[50.0])
+            t._maybe_update_ratio()
+            assert t._prefill_ratio == pytest.approx(2.0)
+        finally:
+            t.shutdown()
+
+    def test_update_clamps_ratio(self):
+        t = self._make_balancing_tier(interval_s=0.0)
+        try:
+            self._seed(t, prefill=[1e6], load=[1.0])
+            t._maybe_update_ratio()
+            assert t._prefill_ratio == 50.0
+        finally:
+            t.shutdown()
+
+    @pytest.mark.parametrize(
+        "prefill,load,expected",
+        [([10.0], [], 1.0 / 1.25), ([], [10.0], 1.25)],
+        ids=["load_empty", "prefill_empty"],
+    )
+    def test_update_nudges_toward_empty_queue(self, prefill, load, expected):
+        t = self._make_balancing_tier(interval_s=0.0)
+        try:
+            self._seed(t, prefill=prefill, load=load)
+            t._maybe_update_ratio()
+            assert t._prefill_ratio == pytest.approx(expected)
+        finally:
+            t.shutdown()
+
+    def test_update_holds_without_routed_hits_or_samples(self):
+        # Warmup: only pure misses, so routing has no effect -> no nudge.
+        t = self._make_balancing_tier(interval_s=0.0)
+        try:
+            self._seed(t, prefill=[10.0], load=[], routed=0)
+            t._maybe_update_ratio()
+            assert t._prefill_ratio == 1.0
+            self._seed(t, prefill=[], load=[], routed=3)
+            t._maybe_update_ratio()
+            assert t._prefill_ratio == 1.0
         finally:
             t.shutdown()
 
@@ -336,66 +518,8 @@ class TestQueueBalancing:
         t = self._make_balancing_tier(enable=False)
         try:
             t._stored_keys = {_to_key(i) for i in range(4)}
-            self._fill_load_queue(t, 20)
-
-            keys = [_to_key(i) for i in range(4)]
-            ctx = ReqContext(req_id="bal-4")
-            results = list(t._lookup_manager.batch_lookup(keys, ctx))
-
-            assert results == [True, True, True, True]
-        finally:
-            t.shutdown()
-
-    def test_no_balancing_when_no_stored_blocks(self):
-        t = self._make_balancing_tier(enable=True)
-        try:
-            self._fill_load_queue(t, 20)
-
-            keys = [_to_key(i) for i in range(4)]
-            ctx = ReqContext(req_id="bal-5")
-            results = list(t._lookup_manager.batch_lookup(keys, ctx))
-
-            assert results == [False, False, False, False]
-            assert t._prefill_queue_blocks == 0
-        finally:
-            t.shutdown()
-
-    def test_low_prefill_ratio(self):
-        # ratio=0.25, load_q=20 → prefill target = 5 blocks
-        # First 4-block request fits (4 < 5), second doesn't (8 >= 5)
-        t = self._make_balancing_tier(prefill_ratio=0.25)
-        try:
-            t._stored_keys = {_to_key(i) for i in range(8)}
-            self._fill_load_queue(t, 20)
-
-            keys1 = [_to_key(i) for i in range(4)]
-            r1 = list(t._lookup_manager.batch_lookup(keys1, ReqContext(req_id="r1")))
-            assert r1 == [False, False, False, False]
-            assert t._prefill_queue_blocks == 4
-
-            keys2 = [_to_key(i) for i in range(4, 8)]
-            r2 = list(t._lookup_manager.batch_lookup(keys2, ReqContext(req_id="r2")))
-            assert r2 == [True, True, True, True]
-            assert t._prefill_queue_blocks == 4
-        finally:
-            t.shutdown()
-
-    def test_high_prefill_ratio(self):
-        # ratio=2.0, load_q=20 → prefill target = 40 blocks
-        # Two 4-block requests both fit (4 < 40, 8 < 40)
-        t = self._make_balancing_tier(prefill_ratio=2.0)
-        try:
-            t._stored_keys = {_to_key(i) for i in range(8)}
-            self._fill_load_queue(t, 20)
-
-            keys1 = [_to_key(i) for i in range(4)]
-            r1 = list(t._lookup_manager.batch_lookup(keys1, ReqContext(req_id="r1")))
-            assert r1 == [False, False, False, False]
-
-            keys2 = [_to_key(i) for i in range(4, 8)]
-            r2 = list(t._lookup_manager.batch_lookup(keys2, ReqContext(req_id="r2")))
-            assert r2 == [False, False, False, False]
-            assert t._prefill_queue_blocks == 8
+            assert self._lookup(t, "d", [0, 1, 2, 3]) == [True] * 4
+            assert not t._req_queue
         finally:
             t.shutdown()
 

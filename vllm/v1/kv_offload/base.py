@@ -5,7 +5,7 @@ Core abstractions for KV cache offloading in vLLM v1.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, NamedTuple, NewType
@@ -83,6 +83,11 @@ class ScheduleEndContext(NamedTuple):
     new_req_ids: Collection[str]
     # Request IDs preempted this step.
     preempted_req_ids: Collection[str]
+    # Request IDs whose prefill completed (first output token sampled),
+    # each reported once.
+    prefill_done_req_ids: Collection[str] = ()
+    # Tokens scheduled this step for requests still in prefill.
+    prefill_scheduled_tokens: Mapping[str, int] | None = None
 
 
 class LoadStoreSpec:
