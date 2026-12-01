@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -27,6 +28,12 @@ from vllm.v1.kv_offload.cpu.common import (
 )
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
+
+# On by default: chunks loaded into CPU are freed once released, so every hit
+# comes from a secondary tier. Set to 0/false/no to keep them cached.
+_ALWAYS_FROM_STORAGE = os.environ.get(
+    "TIERING_ALWAYS_FROM_STORAGE", "1"
+).lower() not in ("0", "false", "no")
 
 
 @dataclass(slots=True)
@@ -237,8 +244,13 @@ class CPUOffloadingManager(OffloadingManager):
             assert chunk.ref_cnt > 0, f"Chunk {key!r} ref_cnt is already 0"
             chunk.ref_cnt -= 1
             if chunk.ref_cnt == 0:
-                self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
-                self._policy.mark_evictable(key)
+                if _ALWAYS_FROM_STORAGE:
+                    # Skip the evictable state: free the chunk immediately.
+                    self._policy.remove(key)
+                    self._free_chunk(chunk)
+                else:
+                    self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
+                    self._policy.mark_evictable(key)
 
     @override
     def prepare_store(
