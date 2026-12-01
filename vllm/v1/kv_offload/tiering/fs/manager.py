@@ -54,6 +54,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_store_block,
     probe_o_direct,
 )
+from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
 if TYPE_CHECKING:
@@ -79,8 +80,17 @@ class FsAsyncLookupManager(AsyncLookupManager):
         paths = [self._tier.file_mapper.get_file_name(k) for k in keys]
         if _HAS_BATCH_LOOKUP_C:
             # C extension: GIL released for the entire faccessat() batch.
-            return batch_lookup_C(paths)
-        return (os.path.exists(p) for p in paths)
+            hits = batch_lookup_C(paths)
+        else:
+            hits = [os.path.exists(p) for p in paths]
+
+        balancer = self._tier._balancer
+        if balancer is None:
+            return hits
+        hits = list(hits)
+        if balancer.route(req_context.req_id, sum(hits)):
+            return [False] * len(hits)
+        return hits
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -117,6 +127,10 @@ class FileSystemTierManager(SecondaryTierManager):
         enable_kv_events: bool = False,
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
+        enable_queue_balancing: bool = False,
+        ratio_init: float = 1.0,
+        ratio_update_interval_s: float = 1.0,
+        ratio_min_samples: int = 20,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -132,6 +146,11 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
         backpressure_detector: Optional backpressure detector.
+        enable_queue_balancing: Route each request to the load or the prefill
+            path, tuning the split by hill climbing on mean finish time.
+        ratio_init: Initial prefill:load odds of the routing split.
+        ratio_update_interval_s: Minimum time between ratio updates.
+        ratio_min_samples: Minimum finished requests per ratio update.
 
         """
         super().__init__(
@@ -199,6 +218,12 @@ class FileSystemTierManager(SecondaryTierManager):
                 root_dir,
                 tier_type,
             )
+
+        self._balancer: QueueBalancer | None = (
+            QueueBalancer(ratio_init, ratio_update_interval_s, ratio_min_samples)
+            if enable_queue_balancing
+            else None
+        )
 
         self._pool = DualQueueThreadPool(
             n_read_threads,
@@ -322,6 +347,8 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_bytes=transfer_bytes,
                 )
             )
+        if self._balancer is not None:
+            self._balancer.maybe_update_ratio()
         return results
 
     @override
@@ -337,6 +364,8 @@ class FileSystemTierManager(SecondaryTierManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
+        if self._balancer is not None:
+            self._balancer.on_request_finished(req_context.req_id)
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:

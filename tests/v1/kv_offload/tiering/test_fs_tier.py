@@ -968,3 +968,117 @@ def test_fs_tier_cross_tp_round_trip(tmp_path):
         assert torch.allclose(reader_tensor[1], expected)
     finally:
         reader.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Queue balancing (v8.1)
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = _Clock()
+    monkeypatch.setattr("vllm.v1.kv_offload.tiering.fs.queue_balance.time.monotonic", c)
+    return c
+
+
+def _finish(balancer, clock, req_id: str, stored: int, latency: float) -> None:
+    balancer.route(req_id, stored)
+    clock.now += latency
+    balancer.on_request_finished(req_id)
+
+
+def test_balancer_zero_hit_request_is_prefill_path(clock):
+    """A request with no stored blocks is timed on the prefill path and never
+    forced."""
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import PATH_PREFILL, QueueBalancer
+
+    b = QueueBalancer(min_samples=1)
+    assert b.route("r", stored_blocks=0) is False
+    clock.now += 2.0
+    b.on_request_finished("r")
+    assert b._window[PATH_PREFILL] == [2.0]
+
+
+def test_balancer_split_follows_ratio_and_is_sticky(clock):
+    """ratio=3 sends 3 of every 4 routed requests to prefill; a re-lookup keeps
+    the first decision."""
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
+
+    b = QueueBalancer(ratio_init=3.0)
+    forced = [b.route(f"r{i}", stored_blocks=4) for i in range(8)]
+    assert sum(forced) == 6
+    assert [b.route(f"r{i}", stored_blocks=4) for i in range(8)] == forced
+
+
+def test_balancer_latency_starts_at_routing_decision(clock):
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import PATH_LOAD, QueueBalancer
+
+    b = QueueBalancer(ratio_init=0.02)
+    clock.now += 100.0  # time before routing must not count
+    assert b.route("r", stored_blocks=4) is False
+    clock.now += 1.5
+    b.on_request_finished("r")
+    assert b._window[PATH_LOAD] == [1.5]
+
+
+def test_balancer_hill_climb_keeps_then_reverses_direction(clock):
+    """Ratio keeps moving while J improves and reverses when J gets worse."""
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import RATIO_STEP, QueueBalancer
+
+    b = QueueBalancer(ratio_init=1.0, update_interval_s=1.0, min_samples=2)
+
+    def window(latency: float) -> None:
+        _finish(b, clock, "a", 0, latency)
+        _finish(b, clock, "b", 0, latency)
+        clock.now += 1.0
+        b.maybe_update_ratio()
+
+    window(4.0)  # first move: only prefill samples -> up
+    assert b.ratio == pytest.approx(RATIO_STEP)
+    window(3.0)  # better -> keep going up
+    assert b.ratio == pytest.approx(RATIO_STEP**2)
+    window(5.0)  # worse -> reverse
+    assert b.ratio == pytest.approx(RATIO_STEP)
+
+
+def test_balancer_waits_for_min_samples(clock):
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
+
+    b = QueueBalancer(update_interval_s=1.0, min_samples=3)
+    _finish(b, clock, "a", 0, 1.0)
+    clock.now += 5.0
+    b.maybe_update_ratio()
+    assert b.ratio == 1.0
+
+
+def test_fs_tier_forces_prefill_when_balancing(tmp_path):
+    """With a high ratio a stored block is reported as a miss; without
+    balancing it is a hit."""
+    tensor = _page_aligned_rand_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    view = memoryview(tensor.numpy())
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        primary_kv_view=view,
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        enable_queue_balancing=True,
+        ratio_init=50.0,
+    )
+    try:
+        tier.submit_store(make_job(1, [key(1)]))
+        drain(tier)
+        ctx = ReqContext(req_id="balanced")
+        assert lookup_and_wait(tier, [key(1)], ctx) == [LookupResult.MISS]
+    finally:
+        tier.shutdown()
