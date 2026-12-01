@@ -314,7 +314,12 @@ class Scheduler(SchedulerInterface):
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            enable_caching=self.cache_config.enable_prefix_caching,
+            # sim-tier-31: keep block caching on for the KV connector even with
+            # --no-enable-prefix-caching; only the local prefix lookup is off.
+            enable_caching=(
+                self.cache_config.enable_prefix_caching or self.connector is not None
+            ),
+            enable_prefix_cache_lookup=self.cache_config.enable_prefix_caching,
             use_eagle=self.use_eagle_block_drop,
             num_prefill_lookahead=self.num_prefill_lookahead,
             log_stats=self.log_stats,

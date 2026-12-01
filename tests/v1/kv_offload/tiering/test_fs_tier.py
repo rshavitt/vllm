@@ -258,6 +258,48 @@ def test_store_then_load_roundtrip(fs_tier):
     ]
 
 
+def test_queue_balancing_forces_prefill_and_tracks_load(tmp_path):
+    """With balancing on, a stored key can be reported as a miss (forced
+    prefill), and a load-routed request records a load speed on completion."""
+    spec = _make_offloading_spec()
+    spec.tokens_per_block = (16,)
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    tier = FileSystemTierManager(
+        offloading_spec=spec,
+        primary_kv_view=memoryview(tensor.numpy()),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        enable_queue_balancing=True,
+        ratio_init=1.0,
+    )
+    try:
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        assert all(r.success for r in drain(tier))
+
+        # ratio=1: first routed request loads, second is forced to prefill.
+        load_ctx = ReqContext(req_id="load")
+        assert lookup_and_wait(tier, [key(1)], load_ctx) == [LookupResult.HIT]
+        prefill_ctx = ReqContext(req_id="prefill")
+        assert lookup_and_wait(tier, [key(1)], prefill_ctx) == [LookupResult.MISS]
+
+        tier.submit_load(
+            TransferJob(
+                job_id=2,
+                keys=[key(1)],
+                chunk_ids=np.array([1], dtype=np.int64),
+                is_promotion=True,
+                req_context=load_ctx,
+            )
+        )
+        assert all(r.success for r in drain(tier))
+        assert tier._balancer is not None
+        assert len(tier._balancer._speeds["load"]) == 1
+    finally:
+        tier.shutdown()
+
+
 def test_invalid_path_raises_at_construction():
     """Construction must fail immediately when the config file cannot be written."""
     tensor = _page_aligned_zero_tensor(32, _BLOCK_ELEMENTS)

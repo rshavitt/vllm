@@ -54,6 +54,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_store_block,
     probe_o_direct,
 )
+from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
 if TYPE_CHECKING:
@@ -79,8 +80,13 @@ class FsAsyncLookupManager(AsyncLookupManager):
         paths = [self._tier.file_mapper.get_file_name(k) for k in keys]
         if _HAS_BATCH_LOOKUP_C:
             # C extension: GIL released for the entire faccessat() batch.
-            return batch_lookup_C(paths)
-        return (os.path.exists(p) for p in paths)
+            hits = batch_lookup_C(paths)
+        else:
+            hits = (os.path.exists(p) for p in paths)
+        balancer = self._tier._balancer
+        if balancer is None:
+            return hits
+        return balancer.filter_lookup(req_context.req_id, [bool(h) for h in hits])
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -117,6 +123,11 @@ class FileSystemTierManager(SecondaryTierManager):
         enable_kv_events: bool = False,
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
+        enable_queue_balancing: bool = False,
+        ratio_init: float = 1.0,
+        ratio_update_interval_s: float = 3.0,
+        ratio_window_size: int = 50,
+        ratio_smoothing_alpha: float = 0.3,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -132,6 +143,13 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
         backpressure_detector: Optional backpressure detector.
+        enable_queue_balancing: Route storage-hit requests between loading
+            and recomputing by measured queue speed (see queue_balance.py).
+        ratio_init: Initial prefill:load split of routed requests.
+        ratio_update_interval_s: Seconds between ratio updates.
+        ratio_window_size: Per-queue number of recent requests averaged.
+        ratio_smoothing_alpha: Log-space smoothing of ratio updates, in
+            (0, 1]; 1 jumps straight to the measured ratio.
 
         """
         super().__init__(
@@ -206,6 +224,27 @@ class FileSystemTierManager(SecondaryTierManager):
             thread_name_prefix="vllm_kv_py_fs",
         )
 
+        self._balancer: QueueBalancer | None = None
+        if enable_queue_balancing:
+            self._balancer = QueueBalancer(
+                tokens_per_key=int(offloading_spec.tokens_per_block[0])
+                * int(offloading_spec.blocks_per_chunk),
+                ratio_init=ratio_init,
+                update_interval_s=ratio_update_interval_s,
+                window_size=ratio_window_size,
+                alpha=ratio_smoothing_alpha,
+            )
+            logger.info(
+                "Queue balancing enabled on '%s': ratio_init=%.2f, "
+                "ratio_update_interval_s=%.1f, ratio_window_size=%d, "
+                "ratio_smoothing_alpha=%.2f",
+                tier_type,
+                ratio_init,
+                ratio_update_interval_s,
+                ratio_window_size,
+                ratio_smoothing_alpha,
+            )
+
         self._lookup_manager = FsAsyncLookupManager(tier=self, tier_type=self.tier_type)
 
     @override
@@ -243,6 +282,8 @@ class FileSystemTierManager(SecondaryTierManager):
         keys = list(job_metadata.keys)
         self._load_job_keys[job_id] = keys
         self._job_block_counts[job_id] = len(keys)
+        if self._balancer is not None:
+            self._balancer.on_load_submitted(job_id, job_metadata.req_context.req_id)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
@@ -296,6 +337,8 @@ class FileSystemTierManager(SecondaryTierManager):
                     )
             load_keys = self._load_job_keys.pop(job_id, None)
             num_succeeded = self._load_progress.pop(job_id, 0)
+            if load_keys is not None and self._balancer is not None:
+                self._balancer.on_load_job_finished(job_id, success)
             if load_keys is not None and not success:
                 # A batched load stops at the first bad block and reports how
                 # many loaded before it. Those earlier blocks are kept in the
@@ -322,6 +365,8 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_bytes=transfer_bytes,
                 )
             )
+        if self._balancer is not None:
+            self._balancer.maybe_update_ratio()
         return results
 
     @override
@@ -337,9 +382,13 @@ class FileSystemTierManager(SecondaryTierManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
+        if self._balancer is not None:
+            self._balancer.on_request_finished(req_context.req_id)
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        if self._balancer is not None:
+            self._balancer.on_schedule_end(context)
         self._lookup_manager.flush()
 
     @override
@@ -349,5 +398,7 @@ class FileSystemTierManager(SecondaryTierManager):
         Shuts down the lookup manager and the thread pool,
         clearing pending tasks and waiting for active threads to complete.
         """
+        if self._balancer is not None:
+            self._balancer.log_stats("Queue balancing final stats")
         self._lookup_manager.shutdown()
         self._pool.shutdown(wait=True)

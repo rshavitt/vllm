@@ -137,6 +137,7 @@ class KVCacheManager:
         hash_block_size: int,
         max_in_flight_tokens: int | None = None,
         enable_caching: bool = True,
+        enable_prefix_cache_lookup: bool | None = None,
         use_eagle: bool = False,
         num_prefill_lookahead: int = 0,
         log_stats: bool = False,
@@ -155,6 +156,15 @@ class KVCacheManager:
             max_in_flight_tokens = max_model_len
 
         self.enable_caching = enable_caching
+        # sim-tier-31: block caching (hashes, cached blocks for the offloading
+        # connector) can stay on while the local GPU prefix-cache lookup is off
+        # (--no-enable-prefix-caching with a KV connector). None = same as
+        # enable_caching.
+        self.enable_prefix_cache_lookup = (
+            enable_caching
+            if enable_prefix_cache_lookup is None
+            else enable_prefix_cache_lookup
+        )
         self.enable_kv_cache_events = enable_kv_cache_events
         self.use_eagle = use_eagle
         self.log_stats = log_stats
@@ -248,7 +258,7 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and not request.skip_reading_prefix_cache
+        return self.enable_prefix_cache_lookup and not request.skip_reading_prefix_cache
 
     def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
         # Don't count a request that skipped the cache lookup.

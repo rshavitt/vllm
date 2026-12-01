@@ -380,6 +380,8 @@ class RequestOffloadState:
     partial_tail_boundary: int | None = None
     # True once on_request_finished has been signaled to the manager.
     finished_signaled: bool = False
+    # True once reported in ScheduleEndContext.prefill_done_req_ids.
+    prefill_done_reported: bool = False
 
     def __post_init__(self) -> None:
         self.group_states = tuple(
@@ -1778,9 +1780,22 @@ class OffloadingConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         self._update_req_states(scheduler_output)
+        prefill_done_req_ids = []
+        prefill_scheduled_tokens = {}
+        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            req_status = self._req_status.get(req_id)
+            if req_status is None:
+                continue
+            if req_status.req.num_output_tokens == 0:
+                prefill_scheduled_tokens[req_id] = num_tokens
+            elif not req_status.prefill_done_reported:
+                req_status.prefill_done_reported = True
+                prefill_done_req_ids.append(req_id)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
+            prefill_done_req_ids=prefill_done_req_ids,
+            prefill_scheduled_tokens=prefill_scheduled_tokens,
         )
         self.manager.on_schedule_end(schedule_end_context)
 
