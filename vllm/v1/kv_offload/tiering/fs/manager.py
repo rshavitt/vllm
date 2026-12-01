@@ -125,9 +125,9 @@ class FileSystemTierManager(SecondaryTierManager):
         backpressure_detector: BackpressureDetector | None = None,
         enable_queue_balancing: bool = False,
         ratio_init: float = 1.0,
-        ratio_update_interval_s: float = 3.0,
-        ratio_window_size: int = 50,
-        ratio_smoothing_alpha: float = 0.3,
+        ratio_update_interval_s: float = 1.0,
+        ratio_window_size: int = 20,
+        ratio_smoothing_alpha: float = 0.75,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and

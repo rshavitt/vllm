@@ -58,9 +58,9 @@ class QueueBalancer:
         self,
         tokens_per_key: int,
         ratio_init: float = 1.0,
-        update_interval_s: float = 3.0,
-        window_size: int = 50,
-        alpha: float = 0.3,
+        update_interval_s: float = 1.0,
+        window_size: int = 20,
+        alpha: float = 0.75,
         stats_log_interval: int = 100,
     ) -> None:
         assert 0.0 < alpha <= 1.0, "ratio_smoothing_alpha must be in (0, 1]"
