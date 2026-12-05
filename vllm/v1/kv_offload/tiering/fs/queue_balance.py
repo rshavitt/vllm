@@ -45,6 +45,7 @@ class QueueBalancer:
         ratio_init: Initial prefill:load odds.
         update_interval_s: Minimum time between ratio updates.
         min_samples: Minimum finished requests in a window to update.
+        ratio_step: Multiplicative ratio change per update (> 1).
 
     """
 
@@ -53,8 +54,12 @@ class QueueBalancer:
         ratio_init: float = 1.0,
         update_interval_s: float = 1.0,
         min_samples: int = 20,
+        ratio_step: float = RATIO_STEP,
     ) -> None:
+        if ratio_step <= 1.0:
+            raise ValueError(f"ratio_step must be > 1, got {ratio_step}")
         self.ratio = min(max(float(ratio_init), RATIO_MIN), RATIO_MAX)
+        self._step = float(ratio_step)
         self._update_interval_s = update_interval_s
         self._min_samples = min_samples
         self._lock = threading.Lock()
@@ -122,13 +127,13 @@ class QueueBalancer:
             self._j_prev = j
 
             old = self.ratio
-            new = old * RATIO_STEP**self._climb_dir
+            new = old * self._step**self._climb_dir
             self.ratio = min(max(new, RATIO_MIN), RATIO_MAX)
             self._window = {PATH_PREFILL: [], PATH_LOAD: []}
 
         logger.info(
             "Adaptive ratio: %.2f -> %.2f (T_prefill=%.3fs, T_load=%.3fs, "
-            "J=%.3fs, J_prev=%s, dir=%+d, n=%d, n_prefill=%d, n_load=%d)",
+            "J=%.3fs, J_prev=%s, dir=%+d, step=%.2f, n=%d, n_prefill=%d, n_load=%d)",
             old,
             self.ratio,
             t_prefill,
@@ -136,6 +141,7 @@ class QueueBalancer:
             j,
             f"{j_prev:.3f}" if j_prev is not None else "none",
             self._climb_dir,
+            self._step,
             n,
             len(lat_p),
             len(lat_l),

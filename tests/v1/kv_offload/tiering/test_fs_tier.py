@@ -1050,6 +1050,22 @@ def test_balancer_hill_climb_keeps_then_reverses_direction(clock):
     assert b.ratio == pytest.approx(RATIO_STEP)
 
 
+def test_balancer_custom_ratio_step(clock):
+    """ratio_step sets the multiplicative change per update."""
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
+
+    b = QueueBalancer(
+        ratio_init=1.0, update_interval_s=1.0, min_samples=2, ratio_step=1.5
+    )
+    _finish(b, clock, "a", 0, 4.0)
+    _finish(b, clock, "b", 0, 4.0)
+    clock.now += 1.0
+    b.maybe_update_ratio()
+    assert b.ratio == pytest.approx(1.5)
+    with pytest.raises(ValueError):
+        QueueBalancer(ratio_step=1.0)
+
+
 def test_balancer_waits_for_min_samples(clock):
     from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
 

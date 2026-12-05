@@ -131,6 +131,7 @@ class FileSystemTierManager(SecondaryTierManager):
         ratio_init: float = 1.0,
         ratio_update_interval_s: float = 1.0,
         ratio_min_samples: int = 20,
+        ratio_step: float = 1.25,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -151,6 +152,7 @@ class FileSystemTierManager(SecondaryTierManager):
         ratio_init: Initial prefill:load odds of the routing split.
         ratio_update_interval_s: Minimum time between ratio updates.
         ratio_min_samples: Minimum finished requests per ratio update.
+        ratio_step: Multiplicative ratio change per update (> 1).
 
         """
         super().__init__(
@@ -220,7 +222,9 @@ class FileSystemTierManager(SecondaryTierManager):
             )
 
         self._balancer: QueueBalancer | None = (
-            QueueBalancer(ratio_init, ratio_update_interval_s, ratio_min_samples)
+            QueueBalancer(
+                ratio_init, ratio_update_interval_s, ratio_min_samples, ratio_step
+            )
             if enable_queue_balancing
             else None
         )
