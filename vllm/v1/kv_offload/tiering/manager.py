@@ -227,10 +227,15 @@ class TieringOffloadingManager(OffloadingManager):
         # Reset at the end of each step in on_schedule_end().
         self._processed_jobs_this_step: bool = False
 
-        # Keys promoted from secondary tiers and now ready in primary. Used to
-        # tell post-promotion hits (expected) from true cached hits
-        # (unexpected when TIERING_ALWAYS_FROM_STORAGE is set).
-        self._promoted_keys: set[OffloadKey] = set()
+        # Keys promoted from secondary tiers and now ready in primary, mapped to
+        # the request that promoted them. Used to tell post-promotion hits
+        # (expected) from true cached hits (unexpected when
+        # TIERING_ALWAYS_FROM_STORAGE is set). A key stays marked until its
+        # promoting request finishes: the scheduler re-looks-up a waiting
+        # request's chunks every step, and those repeat lookups still read
+        # data that came from the secondary tier.
+        self._promoted_by: dict[OffloadKey, str] = {}
+        self._promoted_per_req: dict[str, set[OffloadKey]] = {}
 
         # Per-request state for prepared GPU->primary stores and finalization.
         # Secondary tiers are finalized only after pending primary stores reach
@@ -304,7 +309,11 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 True,
             )
-            self._promoted_keys.update(successful_keys)
+            promoter = transfer_job.req_context.req_id
+            req_keys = self._promoted_per_req.setdefault(promoter, set())
+            for k in successful_keys:
+                self._promoted_by[k] = promoter
+                req_keys.add(k)
         if failed_keys:
             self.primary_tier.complete_write(
                 failed_keys,
@@ -432,10 +441,15 @@ class TieringOffloadingManager(OffloadingManager):
             lookup_duration,
         )
         if primary_hit is LookupResult.HIT:
-            if key in self._promoted_keys:
-                self._promoted_keys.discard(key)
-            else:
-                logger.warning("!!! TRUE CPU CACHE HIT (no promotion) key=%s !!!", key)
+            promoter = self._promoted_by.get(key)
+            if promoter != req_context.req_id:
+                logger.warning(
+                    "!!! TRUE CPU CACHE HIT (no promotion) key=%s !!! "
+                    "req=%s promoter=%s",
+                    key,
+                    req_context.req_id,
+                    promoter,
+                )
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
@@ -831,6 +845,9 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
+        for k in self._promoted_per_req.pop(req_context.req_id, ()):
+            if self._promoted_by.get(k) == req_context.req_id:
+                del self._promoted_by[k]
         state = self._req_state[req_context.req_id]
         state.is_finished = True
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
@@ -940,7 +957,8 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
-        self._promoted_keys.clear()
+        self._promoted_by.clear()
+        self._promoted_per_req.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []
