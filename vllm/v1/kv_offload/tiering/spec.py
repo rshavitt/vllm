@@ -275,6 +275,59 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             )
         )
 
+        # CPU mask (staging-only primary tier), see tiering/cpu_mask.py.
+        metrics[TieringOffloadingMetrics.MASK_SERVED_CHUNKS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Chunks loaded from the primary (CPU) tier to GPU, labeled by "
+                    "where the data came from: own_read (this request's storage "
+                    "read), shared_read (another request's storage read), "
+                    "ownerless_take (a storage read whose reader had finished), "
+                    "unmasked (CPU-cached data, only when the mask is off)."
+                ),
+                labelnames=("source",),
+            )
+        )
+        metrics[TieringOffloadingMetrics.MASK_PENDING_CHUNKS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "First CPU-tier-induced HIT_PENDING per (request, chunk), "
+                    "labeled by reason."
+                ),
+                labelnames=("reason",),
+            )
+        )
+        metrics[TieringOffloadingMetrics.MASK_DELAYED_REQUESTS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Requests deferred at least once by a CPU-tier-induced HIT_PENDING."
+                ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.MASK_DELAY_SECONDS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Sum over delayed requests of the longest time one of their "
+                    "chunks was held back by a CPU-tier-induced HIT_PENDING."
+                ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.MASK_ORPHANS_DROPPED] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Ready, unreferenced CPU chunks with no owner removed by the mask."
+                ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.MASK_STEALS] = OffloadingCounterMetadata(
+            documentation="CPU chunks taken from an idle owner by the mask.",
+        )
+        metrics[TieringOffloadingMetrics.MASK_HOLDS_EXPIRED] = (
+            OffloadingCounterMetadata(
+                documentation="Shared-read CPU copies force-released after timeout.",
+            )
+        )
+
         return metrics
 
     def __init__(self, config: OffloadingConfig):

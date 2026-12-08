@@ -53,6 +53,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.cpu_mask import CPUMask
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 
 logger = init_logger(__name__)
@@ -242,6 +243,9 @@ class TieringOffloadingManager(OffloadingManager):
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
 
+        # Staging-only CPU tier: gate CPU hits to chunks read from storage.
+        self._mask = CPUMask(self)
+
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
         return self._jobs
@@ -274,7 +278,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _complete_promotion(
         self, job_metadata: JobMetadata, completed_job: JobResult
-    ) -> None:
+    ) -> Collection[OffloadKey]:
         transfer_job = job_metadata.transfer_job
         successful_keys = completed_job.successful_keys
         failed_keys: Collection[OffloadKey]
@@ -305,6 +309,7 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 False,
             )
+        return successful_keys
 
     def _process_finished_jobs(self):
         """Unconditionally poll all secondary tiers for completed jobs.
@@ -334,7 +339,10 @@ class TieringOffloadingManager(OffloadingManager):
                 if transfer_job.is_promotion:
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
-                    self._complete_promotion(job_metadata, completed_job)
+                    successful_keys = self._complete_promotion(
+                        job_metadata, completed_job
+                    )
+                    self._mask.on_promotion_finished(transfer_job, successful_keys)
                 else:
                     # primary→secondary transfer completed.
                     # Decrement ref_cnt on primary chunks.
@@ -343,6 +351,7 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                     if completed_job.success:
                         self._update_backpressure(tier, job_metadata, completed_job)
+                        self._mask.on_store_succeeded(tier, transfer_job)
 
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
@@ -389,6 +398,23 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> LookupResult:
         """Check whether a single chunk is offloaded and ready.
 
+        See _lookup_impl(); this wrapper lets the CPU mask track how long a
+        request was held back by CPU-tier HIT_PENDING results.
+        """
+        self._mask.begin_lookup()
+        result = self._lookup_impl(key, req_context, exclude_tier_idx=exclude_tier_idx)
+        self._mask.end_lookup(key, req_context)
+        return result
+
+    def _lookup_impl(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        exclude_tier_idx: int | None = None,
+    ) -> LookupResult:
+        """Check whether a single chunk is offloaded and ready.
+
         Algorithm:
             1. Process any completed async jobs first.
             2. Query primary tier — short-circuit on hit or in-flight.
@@ -417,18 +443,19 @@ class TieringOffloadingManager(OffloadingManager):
 
         start_time = time.monotonic()
         primary_hit = self.primary_tier.lookup(key, req_context)
+        # The CPU mask decides what the primary tier may serve: HIT,
+        # HIT_PENDING, or None to continue with the secondary tiers.
+        primary_result = self._mask.filter_primary(key, req_context, primary_hit)
         lookup_duration = time.monotonic() - start_time
         self._metrics.on_lookup(
             req_context,
             key,
             self._metrics.primary_tier_label,
-            primary_hit,
+            primary_result if primary_result is not None else LookupResult.MISS,
             lookup_duration,
         )
-        if primary_hit is LookupResult.HIT:
-            return LookupResult.HIT
-        if primary_hit is LookupResult.HIT_PENDING:
-            return LookupResult.HIT_PENDING
+        if primary_result is not None:
+            return primary_result
 
         any_retry = False
         for i, tier in enumerate(self.secondary_tiers):
@@ -512,6 +539,8 @@ class TieringOffloadingManager(OffloadingManager):
         entry = tier_pending[ctx_id]
         entry.keys.extend(primary_write_result.keys_to_store)
         entry.chunk_ids.extend(store_spec.chunk_ids)
+        self._mask.on_keys_inserted(primary_write_result.keys_to_store)
+        self._mask.on_promotion_initiated(key, ctx_id)
         return True
 
     def _flush_pending_promotions(self) -> None:
@@ -559,7 +588,9 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
-        return self.primary_tier.prepare_load(keys, req_context)
+        spec = self.primary_tier.prepare_load(keys, req_context)
+        self._mask.on_prepare_load(keys, req_context)
+        return spec
 
     @override
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext):
@@ -587,6 +618,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self.primary_tier.complete_load(keys, req_context)
+        self._mask.on_complete_load(keys, req_context)
 
     @override
     def prepare_store(
@@ -630,6 +662,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         if primary_result is None:
             return None
+        self._mask.on_keys_inserted(primary_result.keys_to_store)
 
         if primary_result.keys_to_store:
             state = self._req_state[req_context.req_id]
@@ -821,6 +854,7 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
+        self._mask.on_request_finished(req_context)
         state = self._req_state[req_context.req_id]
         state.is_finished = True
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
@@ -870,6 +904,7 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup() calls within it skip redundant _process_finished_jobs().
         self._processed_jobs_this_step = False
 
+        self._mask.on_schedule_end()
         self._flush_pending_promotions()
         self._flush_pending_cascades()
         for tier in self.secondary_tiers:
@@ -943,6 +978,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._metrics.on_request_finished(state.req_context)
             finished_req_ids.append(req_id)
 
+        self._mask.reset()
         self.primary_tier.reset_cache()
 
         for req_id in finished_req_ids:

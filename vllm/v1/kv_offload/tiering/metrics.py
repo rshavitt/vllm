@@ -126,6 +126,14 @@ class TieringMetricsTracker:
         self._observe_finished_job_stats(job_metadata, result)
         self._decrement_tier_state(job_metadata)
 
+    def increase_counter(
+        self,
+        name: str,
+        value: int | float = 1,
+        labelvalues: tuple[str, ...] = (),
+    ) -> None:
+        self._stats.increase_counter(name, value, labelvalues=labelvalues)
+
     def on_promotion_allocation_failure(self) -> None:
         self._stats.increase_counter(
             TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
