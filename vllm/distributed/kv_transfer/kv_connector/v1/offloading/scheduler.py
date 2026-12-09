@@ -380,6 +380,13 @@ class RequestOffloadState:
     partial_tail_boundary: int | None = None
     # True once on_request_finished has been signaled to the manager.
     finished_signaled: bool = False
+    # True once the end of this request's prefill has been reported in a
+    # ScheduleEndContext.
+    prefill_done_signaled: bool = False
+    # Tokens this connector is loading for the request (set when the load is
+    # allocated, reset at every lookup). The rest of the request after the
+    # loaded prefix is its prefill tail.
+    num_loading_tokens: int = 0
 
     def __post_init__(self) -> None:
         self.group_states = tuple(
@@ -1073,6 +1080,7 @@ class OffloadingConnectorScheduler:
 
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
+        req_status.num_loading_tokens = 0
 
         num_hit_tokens: int | None
         if request.skip_reading_prefix_cache:
@@ -1100,6 +1108,7 @@ class OffloadingConnectorScheduler:
             return
 
         req_status = self._req_status[request.request_id]
+        req_status.num_loading_tokens = num_external_tokens
 
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         num_cached_tokens = num_locally_computed_tokens + num_external_tokens
@@ -1774,13 +1783,64 @@ class OffloadingConnectorScheduler:
 
         return store_jobs
 
+    def _scan_prefill_state(self) -> tuple[int, list[str]]:
+        """Collect per-step prefill info for the offloading manager.
+
+        Returns:
+            - Offload chunks waiting to be prefilled: the uncomputed tokens of
+              requests in the waiting queue (WAITING / PREEMPTED), excluding
+              requests whose offload lookup is still pending, plus the tails
+              (tokens after the loaded prefix) of requests loading through
+              this connector (WAITING_FOR_REMOTE_KVS). Counted per KV cache
+              group, the unit of a secondary-tier load task.
+            - Requests whose prefill has ended (first output token produced)
+              and was not reported before. Finished requests are still
+              visible here: their state is dropped only later in this step.
+
+        """
+        num_waiting_chunks = 0
+        prefill_done: list[str] = []
+        group_configs = self.config.kv_group_configs
+        for req_id, req_status in self._req_status.items():
+            req = req_status.req
+            remaining = 0
+            if req.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                if req_status.deferred_lookup_start_time is None:
+                    remaining = req.num_tokens - req.num_computed_tokens
+            elif (
+                req.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+                and req_status.num_loading_tokens > 0
+            ):
+                remaining = (
+                    req.num_tokens
+                    - req_status.num_locally_computed_tokens
+                    - req_status.num_loading_tokens
+                )
+            if remaining > 0:
+                num_waiting_chunks += sum(
+                    cdiv(remaining, g.tokens_per_chunk) for g in group_configs
+                )
+            if req.status in (
+                RequestStatus.WAITING,
+                RequestStatus.PREEMPTED,
+                RequestStatus.WAITING_FOR_REMOTE_KVS,
+            ):
+                continue
+            if not req_status.prefill_done_signaled and req.num_output_tokens > 0:
+                req_status.prefill_done_signaled = True
+                prefill_done.append(req_id)
+        return num_waiting_chunks, prefill_done
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         self._update_req_states(scheduler_output)
+        num_waiting_prefill_chunks, prefill_done_req_ids = self._scan_prefill_state()
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
+            num_waiting_prefill_chunks=num_waiting_prefill_chunks,
+            prefill_done_req_ids=prefill_done_req_ids,
         )
         self.manager.on_schedule_end(schedule_end_context)
 

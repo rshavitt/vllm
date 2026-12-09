@@ -17,6 +17,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import functools
 import json
 import os
+import threading
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar
 
@@ -54,6 +55,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_store_block,
     probe_o_direct,
 )
+from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
 if TYPE_CHECKING:
@@ -79,8 +81,19 @@ class FsAsyncLookupManager(AsyncLookupManager):
         paths = [self._tier.file_mapper.get_file_name(k) for k in keys]
         if _HAS_BATCH_LOOKUP_C:
             # C extension: GIL released for the entire faccessat() batch.
-            return batch_lookup_C(paths)
-        return (os.path.exists(p) for p in paths)
+            hits = batch_lookup_C(paths)
+        else:
+            hits = [os.path.exists(p) for p in paths]
+
+        balancer = self._tier._balancer
+        if balancer is None:
+            return hits
+        hits = list(hits)
+        # Only the consecutive stored prefix is loaded; the rest is prefilled.
+        num_hit = next((i for i, h in enumerate(hits) if not h), len(hits))
+        if balancer.route(req_context.req_id, num_hit, len(hits) - num_hit):
+            return [False] * len(hits)
+        return hits
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -117,6 +130,14 @@ class FileSystemTierManager(SecondaryTierManager):
         enable_kv_events: bool = False,
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
+        enable_queue_balancing: bool = False,
+        prefill_percent_init: float = 50.0,
+        balance_update_interval_s: float = 1.0,
+        balance_min_samples: int = 20,
+        prefill_percent_step: float = 5.0,
+        prefill_percent_min: float = 10.0,
+        prefill_percent_max: float = 90.0,
+        balance_deadband: float = 0.05,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -132,6 +153,24 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
         backpressure_detector: Optional backpressure detector.
+        enable_queue_balancing: Route each request to the load or the prefill
+            path: forced prefill when (prefill queue + the request's miss
+            chunks) / (prefill queue + miss + load queue + its hit chunks) <
+            prefill_percent / 100, load otherwise. Every
+            balance_update_interval_s prefill_percent moves one step toward
+            the path with the lower mean time-to-prefill-end (see
+            queue_balance.py).
+        prefill_percent_init: Initial target share (%) of queued chunks that
+            should be waiting for prefill.
+        balance_update_interval_s: Sample window length; the window is
+            cleared and prefill_percent updated once per interval.
+        balance_min_samples: Minimum samples (forced + load) in a window to
+            update.
+        prefill_percent_step: prefill_percent change per update, in points.
+        prefill_percent_min: Lower bound of prefill_percent.
+        prefill_percent_max: Upper bound of prefill_percent.
+        balance_deadband: No update while |T_prefill - T_load| <=
+            balance_deadband * T_load.
 
         """
         super().__init__(
@@ -200,6 +239,27 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
+        # Chunks of submitted load jobs that no pool thread has started yet:
+        # the balancer's load queue. Updated from the scheduler thread (submit)
+        # and pool threads (start), read from the lookup thread.
+        self._queued_load_chunks = 0
+        self._queued_load_lock = threading.Lock()
+
+        self._balancer: QueueBalancer | None = (
+            QueueBalancer(
+                percent_init=prefill_percent_init,
+                update_interval_s=balance_update_interval_s,
+                min_samples=balance_min_samples,
+                percent_step=prefill_percent_step,
+                percent_min=prefill_percent_min,
+                percent_max=prefill_percent_max,
+                deadband=balance_deadband,
+                load_queue_fn=self.num_queued_load_chunks,
+            )
+            if enable_queue_balancing
+            else None
+        )
+
         self._pool = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
@@ -246,7 +306,13 @@ class FileSystemTierManager(SecondaryTierManager):
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
+        num_chunks = len(keys)
+        with self._queued_load_lock:
+            self._queued_load_chunks += num_chunks
+
         def load_task() -> None:
+            with self._queued_load_lock:
+                self._queued_load_chunks -= num_chunks
             try:
                 batch_load_block(
                     paths,
@@ -322,6 +388,8 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_bytes=transfer_bytes,
                 )
             )
+        if self._balancer is not None:
+            self._balancer.maybe_update()
         return results
 
     @override
@@ -337,10 +405,21 @@ class FileSystemTierManager(SecondaryTierManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
+        if self._balancer is not None:
+            self._balancer.on_request_finished(req_context.req_id)
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        if self._balancer is not None:
+            self._balancer.set_prefill_queue(context.num_waiting_prefill_chunks)
+            for req_id in context.prefill_done_req_ids:
+                self._balancer.on_prefill_done(req_id)
         self._lookup_manager.flush()
+
+    def num_queued_load_chunks(self) -> int:
+        """Chunks of submitted load jobs not yet started by a pool thread."""
+        with self._queued_load_lock:
+            return self._queued_load_chunks
 
     @override
     def shutdown(self) -> None:
