@@ -146,6 +146,12 @@ class ScheduleEndContext(NamedTuple):
     new_req_ids: Collection[str]
     # Request IDs preempted this step.
     preempted_req_ids: Collection[str]
+    # Offload chunks (one per KV cache group per tokens_per_chunk tokens) still
+    # to be computed by requests in the scheduler's waiting queue.
+    num_waiting_prefill_chunks: int = 0
+    # Request IDs whose prefill was observed to end (first output token
+    # produced) since the previous schedule end.
+    prefill_done_req_ids: Collection[str] = ()
 
 
 class LoadStoreSpec:

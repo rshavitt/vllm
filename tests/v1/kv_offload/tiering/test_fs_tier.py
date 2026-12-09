@@ -968,3 +968,365 @@ def test_fs_tier_cross_tp_round_trip(tmp_path):
         assert torch.allclose(reader_tensor[1], expected)
     finally:
         reader.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Queue balancing (v8.1)
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = _Clock()
+    monkeypatch.setattr("vllm.v1.kv_offload.tiering.fs.queue_balance.time.monotonic", c)
+    return c
+
+
+def _balancer(load_queue: list[int] | None = None, **kwargs):
+    """QueueBalancer whose load queue is read from load_queue[0]."""
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
+
+    q = load_queue if load_queue is not None else [0]
+    return QueueBalancer(load_queue_fn=lambda: q[0], **kwargs)
+
+
+def _adaptive_logs(caplog_vllm) -> list[str]:
+    return [r.getMessage() for r in caplog_vllm.records if "Adaptive" in r.getMessage()]
+
+
+def test_balancer_zero_hit_request_is_not_a_choice(clock):
+    """A request with no hit blocks goes to prefill, is not forced and is not
+    sampled."""
+    b = _balancer([0], min_samples=1, percent_init=90.0)
+    assert b.route("r", hit_blocks=0, miss_blocks=8) is False
+    clock.now += 2.0
+    b.on_prefill_done("r")
+    assert b._window == {"prefill": [], "load": []}
+    assert b._window_forced_reqs == 0
+    assert b._window_nohit_reqs == 1
+
+
+def test_balancer_share_rule_and_stickiness(clock):
+    """Forced prefill iff (P + miss) / (P + miss + L + hit) < percent; a
+    re-lookup keeps the first decision even after the queues change."""
+    load_q = [6]
+    b = _balancer(load_q, percent_init=50.0)
+
+    b.set_prefill_queue(2)
+    assert b.route("a", hit_blocks=4, miss_blocks=2) is True  # 4/14 = 28.6%
+    b.set_prefill_queue(10)
+    assert b.route("b", hit_blocks=4, miss_blocks=4) is False  # 14/24 = 58.3%
+    load_q[0] = 0
+    b.set_prefill_queue(0)
+    assert b.route("c", hit_blocks=4, miss_blocks=4) is False  # 4/8 = 50%
+    assert b.route("d", hit_blocks=4, miss_blocks=3) is True  # 3/7 = 42.9%
+
+    # Only the hit chunks of forced requests count as forced prefill.
+    assert b._window_forced_reqs == 2
+    assert b._window_forced_chunks == 8
+
+    b.set_prefill_queue(1000)
+    assert [b.route(r, hit_blocks=1, miss_blocks=0) for r in "abcd"] == [
+        True,
+        False,
+        False,
+        True,
+    ]
+
+
+def test_balancer_percent_matches_old_ratio(clock):
+    """prefill_percent 75 is the old ratio 3: forced while (P + miss) is less
+    than 3x (L + hit)."""
+    b = _balancer([0], percent_init=75.0)
+    assert b.route("a", hit_blocks=10, miss_blocks=29) is True
+    assert b.route("b", hit_blocks=10, miss_blocks=30) is False
+
+
+def test_balancer_latency_is_routing_to_prefill_end(clock):
+    """Time before routing and after the prefill end (decode) is not counted;
+    a request finishing without a prefill end gives no sample."""
+    b = _balancer([0])
+    b.set_prefill_queue(100)  # 100/104 >= 50% -> load
+    clock.now += 100.0  # time before routing must not count
+    assert b.route("r", hit_blocks=4, miss_blocks=0) is False
+    clock.now += 1.5
+    b.on_prefill_done("r")
+    clock.now += 30.0  # decode must not count
+    b.on_prefill_done("r")  # duplicate signal ignored
+    b.on_request_finished("r")
+    assert b._window["load"] == [1.5]
+
+    b.route("aborted", hit_blocks=4, miss_blocks=0)
+    clock.now += 5.0
+    b.on_request_finished("aborted")
+    assert b._window["load"] == [1.5]
+
+
+_req_counter = iter(range(10**9))
+
+
+def _sample(b, clock, path: str, latency: float) -> None:
+    """Add one finished-prefill sample on the given path (load queue is 0)."""
+    req_id = f"s{next(_req_counter)}"
+    if path == "load":
+        b.set_prefill_queue(10**9)  # prefill share ~100% -> load
+        assert b.route(req_id, hit_blocks=1, miss_blocks=0) is False
+    else:
+        b.set_prefill_queue(0)  # prefill share 0% -> forced prefill
+        assert b.route(req_id, hit_blocks=1, miss_blocks=0) is True
+    clock.now += latency
+    b.on_prefill_done(req_id)
+    b.on_request_finished(req_id)
+
+
+def _close_window(b, clock) -> None:
+    clock.now = b._window_start + b._update_interval_s
+    b.maybe_update()
+
+
+def _window(b, clock, t_prefill: float | None, t_load: float | None) -> float:
+    if t_prefill is not None:
+        _sample(b, clock, "prefill", t_prefill)
+    if t_load is not None:
+        _sample(b, clock, "load", t_load)
+    _close_window(b, clock)
+    return b.prefill_percent
+
+
+def test_balancer_moves_toward_faster_path(clock, caplog_vllm):
+    """T_prefill < T_load -> +step, T_prefill > T_load -> -step."""
+    import logging
+
+    b = _balancer(update_interval_s=10.0, min_samples=2)
+    with caplog_vllm.at_level(logging.INFO):
+        assert _window(b, clock, 1.0, 3.0) == 55.0
+        assert _window(b, clock, 3.0, 1.0) == 50.0
+        assert _window(b, clock, 3.0, 1.0) == 45.0
+    msgs = _adaptive_logs(caplog_vllm)
+    assert len(msgs) == 3
+    assert "updated: T_prefill < T_load -> increase: 50.0 -> 55.0" in msgs[0]
+    assert "updated: T_prefill > T_load -> decrease: 55.0 -> 50.0" in msgs[1]
+
+
+def test_balancer_deadband(clock, caplog_vllm):
+    """No update while T_prefill is within 5% of T_load, either way."""
+    import logging
+
+    b = _balancer(update_interval_s=10.0, min_samples=2)
+    with caplog_vllm.at_level(logging.INFO):
+        assert _window(b, clock, 1.04, 1.0) == 50.0
+        assert _window(b, clock, 0.96, 1.0) == 50.0
+        assert _window(b, clock, 1.06, 1.0) == 45.0
+        assert _window(b, clock, 0.94, 1.0) == 50.0
+    msgs = _adaptive_logs(caplog_vllm)
+    assert "not updated: T_prefill within 5.0% of T_load (+4.0%)" in msgs[0]
+    assert "not updated: T_prefill within 5.0% of T_load (-4.0%)" in msgs[1]
+
+
+def test_balancer_one_sided_window_steps_toward_empty_path(clock, caplog_vllm):
+    import logging
+
+    b = _balancer(update_interval_s=1.0, min_samples=1)
+    with caplog_vllm.at_level(logging.INFO):
+        assert _window(b, clock, None, 0.1) == 55.0  # only load -> toward prefill
+        assert _window(b, clock, 0.1, None) == 50.0  # only prefill -> toward load
+    msgs = _adaptive_logs(caplog_vllm)
+    assert "updated: no prefill samples -> step toward prefill" in msgs[0]
+    assert "updated: no load samples -> step toward load" in msgs[1]
+
+
+def test_balancer_window_cleared_every_interval(clock, caplog_vllm):
+    """Samples never carry over, even when the window was too small to update;
+    no log before the interval ends."""
+    import logging
+
+    b = _balancer(update_interval_s=1.0, min_samples=3)
+    with caplog_vllm.at_level(logging.INFO):
+        _sample(b, clock, "prefill", 0.1)
+        _sample(b, clock, "load", 0.2)
+        b.maybe_update()  # 0.3s < 1s: nothing happens
+        assert len(b._window["prefill"]) == 1
+        assert _adaptive_logs(caplog_vllm) == []
+        _close_window(b, clock)
+    assert b.prefill_percent == 50.0
+    assert b._window == {"prefill": [], "load": []}
+    assert "not updated: too few samples (2 < 3)" in _adaptive_logs(caplog_vllm)[0]
+
+
+def test_balancer_bounds(clock, caplog_vllm):
+    """prefill_percent stays within [percent_min, percent_max] (default
+    [10, 90]); hitting a bound is logged."""
+    import logging
+
+    from vllm.v1.kv_offload.tiering.fs.queue_balance import QueueBalancer
+
+    b = _balancer(percent_init=88.0, update_interval_s=1.0, min_samples=1)
+    with caplog_vllm.at_level(logging.INFO):
+        assert _window(b, clock, 0.1, 1.0) == 90.0
+        assert _window(b, clock, 0.1, 1.0) == 90.0
+    assert "already at percent_max" in _adaptive_logs(caplog_vllm)[1]
+
+    b = _balancer(percent_init=12.0, update_interval_s=1.0, min_samples=1)
+    assert _window(b, clock, 1.0, 0.1) == 10.0
+    assert _window(b, clock, 1.0, 0.1) == 10.0
+
+    assert QueueBalancer(percent_init=0.0).prefill_percent == 10.0
+    assert QueueBalancer(percent_init=100.0).prefill_percent == 90.0
+
+    for kwargs in (
+        {"percent_step": 0.0},
+        {"percent_min": -1.0},
+        {"percent_max": 101.0},
+        {"percent_min": 60.0, "percent_max": 40.0},
+        {"deadband": -0.1},
+        {"min_samples": 0},
+        {"update_interval_s": -1.0},
+    ):
+        with pytest.raises(ValueError):
+            QueueBalancer(**kwargs)
+
+
+def test_balancer_custom_step_and_deadband(clock):
+    b = _balancer(update_interval_s=1.0, min_samples=1, percent_step=10.0, deadband=0.2)
+    assert _window(b, clock, 1.15, 1.0) == 50.0  # inside 20%
+    assert _window(b, clock, 0.7, 1.0) == 60.0
+
+
+def _balancing_tier(tmp_path, **kwargs) -> FileSystemTierManager:
+    tensor = _page_aligned_rand_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    return FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        primary_kv_view=memoryview(tensor.numpy()),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        enable_queue_balancing=True,
+        **kwargs,
+    )
+
+
+def test_fs_tier_balancing_uses_queues(tmp_path):
+    """The request's hit is its stored consecutive prefix, the rest is miss.
+    With hit=1, miss=2 and prefill_percent=50: an empty load queue gives a
+    prefill share of 2/3 -> load (real verdicts); 8 queued load chunks give
+    2/11 -> forced prefill (all misses)."""
+    tier = _balancing_tier(tmp_path, prefill_percent_init=50.0)
+    keys = [key(1), key(2), key(3)]
+    try:
+        tier.submit_store(make_job(1, [key(1), key(3)]))
+        drain(tier)
+        assert lookup_and_wait(tier, keys, ReqContext(req_id="idle")) == [
+            LookupResult.HIT,
+            LookupResult.MISS,
+            LookupResult.HIT,
+        ]
+        tier.on_request_finished(ReqContext(req_id="idle"))
+
+        tier._queued_load_chunks = 8  # pretend 8 chunks are waiting to load
+        assert (
+            lookup_and_wait(tier, keys, ReqContext(req_id="busy"))
+            == [LookupResult.MISS] * 3
+        )
+        assert tier._balancer is not None
+        assert tier._balancer._window_forced_chunks == 1
+    finally:
+        tier._queued_load_chunks = 0
+        tier.shutdown()
+
+
+def test_fs_tier_prefill_queue_and_prefill_done_from_context(tmp_path):
+    """on_schedule_end feeds the prefill queue and prefill-end events to the
+    balancer; the load queue counts loads not yet started."""
+    tier = _balancing_tier(tmp_path, prefill_percent_init=50.0)
+    try:
+        tier.submit_store(make_job(1, [key(1)]))
+        drain(tier)
+        tier._queued_load_chunks = 8
+        ctx = ReqContext(req_id="r")
+        tier.lookup(key(1), ctx)
+        # (16 prefill + 0 miss) / (16 + 0 + 8 load + 1 hit) = 64% >= 50% -> load.
+        tier.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=(), num_waiting_prefill_chunks=16
+            )
+        )
+        deadline = time.monotonic() + 1.0
+        while tier._lookup_manager._pending_results.empty():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert tier.lookup(key(1), ctx) == LookupResult.HIT
+
+        b = tier._balancer
+        assert b is not None
+        tier.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=(), prefill_done_req_ids=["r"]
+            )
+        )
+        assert len(b._window["load"]) == 1
+
+        tier._queued_load_chunks = 0
+        tier.submit_load(make_job(2, [key(1)]))
+        drain(tier)
+        assert tier.num_queued_load_chunks() == 0
+    finally:
+        tier._queued_load_chunks = 0
+        tier.shutdown()
+
+
+def test_connector_scan_prefill_state():
+    """The connector counts waiting work, including tails of loading
+    requests, in chunks per KV group and reports each prefill end once."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.request import RequestStatus
+
+    def st(status, num_tokens, computed=0, outputs=0, deferred=None, local=0, load=0):
+        req = SimpleNamespace(
+            status=status,
+            num_tokens=num_tokens,
+            num_computed_tokens=computed,
+            num_output_tokens=outputs,
+        )
+        return SimpleNamespace(
+            req=req,
+            deferred_lookup_start_time=deferred,
+            prefill_done_signaled=False,
+            num_locally_computed_tokens=local,
+            num_loading_tokens=load,
+        )
+
+    groups = (
+        SimpleNamespace(tokens_per_chunk=16),
+        SimpleNamespace(tokens_per_chunk=32),
+    )
+    waiting = RequestStatus.WAITING_FOR_REMOTE_KVS
+    fake = SimpleNamespace(
+        config=SimpleNamespace(kv_group_configs=groups),
+        _req_status={
+            "waiting": st(RequestStatus.WAITING, 40),  # 3 + 2 chunks
+            "preempted": st(RequestStatus.PREEMPTED, 20, outputs=4),  # 2 + 1
+            "lookup_pending": st(RequestStatus.WAITING, 400, deferred=1.0),
+            # tail = 100 - 4 local - 64 loading = 32 tokens: 2 + 1 chunks
+            "loading": st(waiting, 100, local=4, load=64),
+            "loading_elsewhere": st(waiting, 400),  # not loading via us
+            "prefilling": st(RequestStatus.RUNNING, 400, computed=100),
+            "decoding": st(RequestStatus.RUNNING, 401, computed=400, outputs=1),
+            "finished": st(RequestStatus.FINISHED_LENGTH_CAPPED, 101, outputs=1),
+        },
+    )
+    scan = OffloadingConnectorScheduler._scan_prefill_state
+    assert scan(fake) == (11, ["decoding", "finished"])
+    assert scan(fake) == (11, [])
