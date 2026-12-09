@@ -283,44 +283,20 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     "where the data came from: own_read (this request's storage "
                     "read), shared_read (another request's storage read), "
                     "ownerless_take (a storage read whose reader had finished), "
-                    "unmasked (CPU-cached data, only when the mask is off)."
+                    "store_in_flight (a previous request's GPU->CPU store whose "
+                    "write to storage had not finished), unmasked (CPU-cached "
+                    "data, only when the mask is off)."
                 ),
                 labelnames=("source",),
-            )
-        )
-        metrics[TieringOffloadingMetrics.MASK_PENDING_CHUNKS] = (
-            OffloadingCounterMetadata(
-                documentation=(
-                    "First CPU-tier-induced HIT_PENDING per (request, chunk), "
-                    "labeled by reason."
-                ),
-                labelnames=("reason",),
-            )
-        )
-        metrics[TieringOffloadingMetrics.MASK_DELAYED_REQUESTS] = (
-            OffloadingCounterMetadata(
-                documentation=(
-                    "Requests deferred at least once by a CPU-tier-induced HIT_PENDING."
-                ),
-            )
-        )
-        metrics[TieringOffloadingMetrics.MASK_DELAY_SECONDS] = (
-            OffloadingCounterMetadata(
-                documentation=(
-                    "Sum over delayed requests of the longest time one of their "
-                    "chunks was held back by a CPU-tier-induced HIT_PENDING."
-                ),
             )
         )
         metrics[TieringOffloadingMetrics.MASK_ORPHANS_DROPPED] = (
             OffloadingCounterMetadata(
                 documentation=(
-                    "Ready, unreferenced CPU chunks with no owner removed by the mask."
+                    "Ready, unreferenced CPU chunks nobody would release, removed "
+                    "by the mask so the lookup goes to storage."
                 ),
             )
-        )
-        metrics[TieringOffloadingMetrics.MASK_STEALS] = OffloadingCounterMetadata(
-            documentation="CPU chunks taken from an idle owner by the mask.",
         )
         metrics[TieringOffloadingMetrics.MASK_HOLDS_EXPIRED] = (
             OffloadingCounterMetadata(

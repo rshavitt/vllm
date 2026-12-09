@@ -349,6 +349,7 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
+                    self._mask.on_store_job_finished(transfer_job.keys)
                     if completed_job.success:
                         self._update_backpressure(tier, job_metadata, completed_job)
                         self._mask.on_store_succeeded(tier, transfer_job)
@@ -390,23 +391,6 @@ class TieringOffloadingManager(OffloadingManager):
 
     @override
     def lookup(
-        self,
-        key: OffloadKey,
-        req_context: ReqContext,
-        *,
-        exclude_tier_idx: int | None = None,
-    ) -> LookupResult:
-        """Check whether a single chunk is offloaded and ready.
-
-        See _lookup_impl(); this wrapper lets the CPU mask track how long a
-        request was held back by CPU-tier HIT_PENDING results.
-        """
-        self._mask.begin_lookup()
-        result = self._lookup_impl(key, req_context, exclude_tier_idx=exclude_tier_idx)
-        self._mask.end_lookup(key, req_context)
-        return result
-
-    def _lookup_impl(
         self,
         key: OffloadKey,
         req_context: ReqContext,
@@ -813,6 +797,7 @@ class TieringOffloadingManager(OffloadingManager):
             req_context=req_context,
         )
         self._register_job(job_metadata, tier_idx)
+        self._mask.on_store_job_created(keys)
         return job_metadata
 
     @override

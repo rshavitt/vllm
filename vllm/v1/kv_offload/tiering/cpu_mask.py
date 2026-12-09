@@ -1,37 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU-tier mask: make the primary (CPU) tier staging-only.
+"""CPU-tier mask: make the primary (CPU) tier staging-only, and count what
+CPU hits remain.
 
 With ``TIERING_ALWAYS_FROM_STORAGE`` on (the default, see cpu/manager.py), a
-CPU chunk is freed as soon as its last reader releases it. This module adds
-the lookup-side gate on top of that: a CPU chunk is handed to a request only
-if it came from a storage read that request is entitled to.
+CPU chunk is freed as soon as its last reader releases it, so nothing stays
+cached in CPU. The mask never delays a request: a chunk that is ready in CPU
+is served. What it does:
 
-A primary-tier HIT is served when:
-  * the key belongs to a shared-read group and the request is a member
-    (it waited on that storage read while it was in flight), or
-  * the chunk was just promoted from storage and nobody claimed it yet
-    (the reader itself, another request, or the first request to ask when
-    the reader already finished), or
-  * the request owns the chunk (its own promotion), on every re-walk.
+  * Tracks where each CPU copy came from: a storage read (promotion), or a
+    GPU->CPU store.
+  * Drops a ready, unreferenced copy that nobody will release (a GPU store
+    whose cascade was skipped, or a storage read whose reader finished and
+    whose copy was already claimed), so the lookup goes to storage.
+  * Shares an in-flight storage read: requests that wait on it (native
+    HIT_PENDING while the read is in flight) get the copy held for them
+    until each has loaded it (``TIERING_MASK_SHARE_READS``, default on).
 
-Any other ("foreign") CPU chunk -- a GPU->CPU store whose cascade to storage
-is still in flight, or another live request's promoted chunk -- returns
-HIT_PENDING: the request waits until the holder releases the chunk, the mask
-frees it, and the next lookup reads it from storage. A ready, unreferenced
-chunk with no live owner is dropped at once (nobody would ever release it),
-and an owner idle for ``TIERING_MASK_STEAL_S`` loses its chunk (deadlock
-breaker for requests that each own a chunk the other needs).
-
-Counters (exported through the tiering metrics):
-  * mask_served_chunks{source}: chunks loaded CPU->GPU, by where the data
-    came from: own_read, shared_read, ownerless_take, unmasked.
-  * mask_pending_chunks{reason}: first CPU-induced HIT_PENDING per
-    (request, key): foreign_ready, group_nonmember, store_write_pending,
-    foreign_promotion_pending.
-  * mask_delayed_requests / mask_delay_seconds: requests held back by those
-    HIT_PENDINGs, and the sum over them of the longest per-key wait.
-  * mask_orphans_dropped / mask_steals / mask_holds_expired: safety nets.
+Counter ``mask_served_chunks{source}``, per chunk loaded CPU->GPU:
+  own_read        this request's own storage read.
+  shared_read     another request's storage read.
+  ownerless_take  a storage read whose reader finished before using it.
+  store_in_flight a previous request's GPU->CPU store still in CPU (its write
+                  to storage not finished yet): a true CPU hit.
+  unmasked        CPU-cached data (only when the mask is off).
+Plus ``mask_orphans_dropped`` and ``mask_holds_expired`` (safety nets).
 """
 
 import os
@@ -63,21 +56,14 @@ def _env_bool(name: str, default: bool) -> bool:
 SHARE_READS = _env_bool("TIERING_MASK_SHARE_READS", True)
 # A shared copy is force-released after this long.
 HOLD_MAX_S = float(os.environ.get("TIERING_MASK_HOLD_MAX_S", "60"))
-# An owner that leaves its ready chunk unread this long, with no storage read
-# of its own in flight, loses it to a waiting request.
-STEAL_S = float(os.environ.get("TIERING_MASK_STEAL_S", "5"))
 # After a successful store, correct a cached "not there" lookup verdict.
 CONFIRM_STORES = _env_bool("TIERING_MASK_CONFIRM_STORES", True)
 
 SRC_OWN = "own_read"
 SRC_SHARED = "shared_read"
 SRC_OWNERLESS = "ownerless_take"
+SRC_STORE_IN_FLIGHT = "store_in_flight"
 SRC_UNMASKED = "unmasked"
-
-PENDING_FOREIGN = "foreign_ready"
-PENDING_GROUP = "group_nonmember"
-PENDING_STORE_WRITE = "store_write_pending"
-PENDING_FOREIGN_PROMO = "foreign_promotion_pending"
 
 
 def mask_enabled() -> bool:
@@ -87,21 +73,23 @@ def mask_enabled() -> bool:
 @dataclass(slots=True)
 class _Group:
     members: set[str]
-    reader: str
     created: float
     req_context: ReqContext
 
 
 class CPUMask:
-    """Lookup gate and bookkeeping; owned by TieringOffloadingManager."""
+    """Lookup bookkeeping; owned by TieringOffloadingManager."""
 
     def __init__(self, manager: "TieringOffloadingManager") -> None:
         self._m = manager
-        # Promoted from storage, ready in CPU, not yet claimed by a lookup.
-        self._promoted_keys: set[OffloadKey] = set()
-        # Promoted chunk -> live request that owns it, and the reverse.
-        self._owner: dict[OffloadKey, str] = {}
-        self._owned_by_req: dict[str, set[OffloadKey]] = {}
+        # Current CPU copy came from storage: key -> request that read it.
+        self._copy_reader: dict[OffloadKey, str] = {}
+        # Copies from storage not yet claimed by any lookup.
+        self._unclaimed: set[OffloadKey] = set()
+        # Copy whose reader finished -> the request that claimed it.
+        self._ownerless_taker: dict[OffloadKey, str] = {}
+        # Primary->secondary store jobs in flight, per key.
+        self._storing: dict[OffloadKey, int] = {}
         # Storage read in flight: key -> reading request.
         self._reader: dict[OffloadKey, str] = {}
         # Requests waiting on an in-flight read of key (shared-read mode).
@@ -110,64 +98,23 @@ class CPUMask:
         # Shared copies held for their members.
         self._group: dict[OffloadKey, _Group] = {}
         self._req_groups: dict[str, set[OffloadKey]] = {}
-        # key -> (owner, first time a foreign request found it ready).
-        self._foreign_since: dict[OffloadKey, tuple[str, float]] = {}
-
-        # Metrics bookkeeping, per request.
+        # Source of each HIT, per request, counted when the chunk is loaded.
         self._hit_source: dict[str, dict[OffloadKey, str]] = {}
-        self._pending_seen: dict[str, set[OffloadKey]] = {}
-        self._pending_since: dict[str, dict[OffloadKey, float]] = {}
-        self._req_delay: dict[str, float] = {}
-        # Set when the current lookup() returned a CPU-induced HIT_PENDING.
-        self._lookup_was_pending = False
 
-        self._num_steals = 0
         self._num_orphans = 0
         self._num_expired = 0
-
-    # ------------------------------------------------------------------
-    # Metrics helpers
-    # ------------------------------------------------------------------
 
     def _count(
         self, name: str, value: int | float = 1, labelvalues: tuple[str, ...] = ()
     ) -> None:
         self._m._metrics.increase_counter(name, value, labelvalues)
 
-    def _record_hit(self, req_id: str, key: OffloadKey, source: str) -> None:
-        self._hit_source.setdefault(req_id, {})[key] = source
-
-    def _note_pending(self, req_id: str, key: OffloadKey, reason: str) -> None:
-        self._lookup_was_pending = True
-        # Start (or keep) the wait timer for this (request, key).
-        self._pending_since.setdefault(req_id, {}).setdefault(key, time.monotonic())
-        seen = self._pending_seen.setdefault(req_id, set())
-        if key in seen:
-            return
-        seen.add(key)
-        self._count(TieringOffloadingMetrics.MASK_PENDING_CHUNKS, 1, (reason,))
-        if req_id not in self._req_delay:
-            self._req_delay[req_id] = 0.0
-            self._count(TieringOffloadingMetrics.MASK_DELAYED_REQUESTS)
-
-    def begin_lookup(self) -> None:
-        self._lookup_was_pending = False
-
-    def end_lookup(self, key: OffloadKey, req_context: ReqContext) -> None:
-        """A lookup that was not held back by the CPU tier resolves the key."""
-        if self._lookup_was_pending:
-            return
-        pending = self._pending_since.get(req_context.req_id)
-        if not pending:
-            return
-        t0 = pending.pop(key, None)
-        if t0 is None:
-            return
-        req_id = req_context.req_id
-        self._req_delay[req_id] = max(self._req_delay[req_id], time.monotonic() - t0)
+    def _alive(self, req_id: str) -> bool:
+        state = self._m._req_state.get(req_id)
+        return state is not None and not state.is_finished
 
     # ------------------------------------------------------------------
-    # Lookup gate
+    # Lookup
     # ------------------------------------------------------------------
 
     def filter_primary(
@@ -179,126 +126,80 @@ class CPUMask:
         with the secondary tiers (a primary MISS, or a dropped orphan).
         """
         req_id = req_context.req_id
-        if primary_hit is LookupResult.HIT:
-            group = self._group.get(key)
-            if group is not None:
-                if req_id in group.members:
-                    self._promoted_keys.discard(key)
-                    self._record_hit(
-                        req_id, key, SRC_OWN if req_id == group.reader else SRC_SHARED
-                    )
-                    return LookupResult.HIT
-                self._note_pending(req_id, key, PENDING_GROUP)
-                return LookupResult.HIT_PENDING
-
-            if key in self._promoted_keys:
-                self._promoted_keys.discard(key)
-                owner = self._owner.get(key)
-                if owner is None:
-                    # The reader already finished: the first taker owns it.
-                    self._set_owner(key, req_id)
-                    source = SRC_OWNERLESS
-                else:
-                    source = SRC_OWN if owner == req_id else SRC_SHARED
-                self._record_hit(req_id, key, source)
-                return LookupResult.HIT
-
-            if self._owner.get(key) == req_id:
-                # Own promoted chunk stays a HIT on every re-walk.
-                self._foreign_since.pop(key, None)
-                self._record_hit(req_id, key, SRC_OWN)
-                return LookupResult.HIT
-
-            if mask_enabled():
-                if self._drop_orphan(key, req_context):
-                    return None
-                self._note_pending(req_id, key, PENDING_FOREIGN)
-                return LookupResult.HIT_PENDING
-
-            self._record_hit(req_id, key, SRC_UNMASKED)
-            return LookupResult.HIT
-
         if primary_hit is LookupResult.HIT_PENDING:
+            # Native: a write into CPU (GPU store or storage read) is in
+            # flight. A request waiting on another request's read joins it.
             reader = self._reader.get(key)
-            if reader is None:
-                # GPU->CPU store still being written.
-                self._note_pending(req_id, key, PENDING_STORE_WRITE)
-            elif reader != req_id:
+            if reader is not None and reader != req_id:
                 waiters = self._waiters.get(key)
                 if waiters is not None:
                     waiters.add(req_id)
                     self._req_waiting.setdefault(req_id, set()).add(key)
-                self._note_pending(req_id, key, PENDING_FOREIGN_PROMO)
-            # reader == req_id: its own storage read, not a CPU-induced wait.
             return LookupResult.HIT_PENDING
+        if primary_hit is not LookupResult.HIT:
+            return None
 
-        return None
+        source = self._classify_hit(key, req_id)
+        if source is None:
+            return None  # orphan dropped: go to storage
+        self._hit_source.setdefault(req_id, {})[key] = source
+        return LookupResult.HIT
 
-    def _set_owner(self, key: OffloadKey, req_id: str) -> None:
-        self._owner[key] = req_id
-        self._owned_by_req.setdefault(req_id, set()).add(key)
+    def _classify_hit(self, key: OffloadKey, req_id: str) -> str | None:
+        reader = self._copy_reader.get(key)
+        if reader is not None:
+            # The copy came from storage.
+            if reader == req_id:
+                self._unclaimed.discard(key)
+                return SRC_OWN
+            if self._ownerless_taker.get(key) == req_id:
+                return SRC_OWNERLESS
+            if key in self._group:
+                return SRC_SHARED
+            if key in self._unclaimed:
+                self._unclaimed.discard(key)
+                if self._alive(reader):
+                    return SRC_SHARED
+                self._ownerless_taker[key] = req_id
+                return SRC_OWNERLESS
+            if (
+                mask_enabled()
+                and not self._alive(reader)
+                and not self._alive(self._ownerless_taker.get(key, ""))
+                and self._drop_orphan(key)
+            ):
+                return None
+            return SRC_SHARED
 
-    def _clear_owner(self, key: OffloadKey) -> None:
-        owner = self._owner.pop(key, None)
-        if owner is None:
-            return
-        owned = self._owned_by_req.get(owner)
-        if owned is not None:
-            owned.discard(key)
-            if not owned:
-                del self._owned_by_req[owner]
+        # The copy came from a GPU->CPU store.
+        if not mask_enabled():
+            return SRC_UNMASKED
+        if key in self._storing:
+            return SRC_STORE_IN_FLIGHT
+        if self._drop_orphan(key):
+            return None
+        # Pinned by another request that is loading it.
+        return SRC_STORE_IN_FLIGHT
 
-    def _alive(self, req_id: str) -> bool:
-        state = self._m._req_state.get(req_id)
-        return state is not None and not state.is_finished
-
-    def _has_read_in_flight(self, req_id: str) -> bool:
-        if any(
-            job.transfer_job.is_promotion
-            and job.transfer_job.req_context.req_id == req_id
-            for job in self._m._jobs.values()
-        ):
-            return True
-        return any(req_id in d for d in self._m._pending_load_submissions.values())
-
-    def _drop_orphan(self, key: OffloadKey, req_context: ReqContext) -> bool:
+    def _drop_orphan(self, key: OffloadKey) -> bool:
         """Remove a ready, unreferenced chunk nobody will release. True if removed."""
         primary = self._m.primary_tier
         chunk = primary._policy.get(key)
         if chunk is None or not chunk.is_ready or chunk.ref_cnt != 0:
             return False
-        owner = self._owner.get(key)
-        if owner is not None:
-            now = time.monotonic()
-            since = self._foreign_since.get(key)
-            if since is None or since[0] != owner:
-                self._foreign_since[key] = (owner, now)
-                return False
-            if now - since[1] < STEAL_S or self._has_read_in_flight(owner):
-                return False
-            self._clear_owner(key)
-            self._num_steals += 1
-            self._count(TieringOffloadingMetrics.MASK_STEALS)
-            if self._num_steals <= 20 or self._num_steals % 100 == 0:
-                logger.warning(
-                    "CPU mask: chunk taken from idle owner key=%s owner=%s "
-                    "request=%s waited_s=%.1f total=%d",
-                    key,
-                    owner,
-                    req_context.req_id,
-                    now - since[1],
-                    self._num_steals,
-                )
-        else:
-            self._num_orphans += 1
-            self._count(TieringOffloadingMetrics.MASK_ORPHANS_DROPPED)
         primary._policy.remove(key)
         primary._free_chunk(chunk)
         primary._num_evictable_cache_chunks -= 1
         assert primary._num_evictable_cache_chunks >= 0
-        self._foreign_since.pop(key, None)
-        self._promoted_keys.discard(key)
+        self._forget_copy(key)
+        self._num_orphans += 1
+        self._count(TieringOffloadingMetrics.MASK_ORPHANS_DROPPED)
         return True
+
+    def _forget_copy(self, key: OffloadKey) -> None:
+        self._copy_reader.pop(key, None)
+        self._unclaimed.discard(key)
+        self._ownerless_taker.pop(key, None)
 
     # ------------------------------------------------------------------
     # Hooks called by TieringOffloadingManager
@@ -307,9 +208,7 @@ class CPUMask:
     def on_keys_inserted(self, keys: Collection[OffloadKey]) -> None:
         """Keys got a fresh primary slot: marks from an older copy are void."""
         for key in keys:
-            self._promoted_keys.discard(key)
-            self._clear_owner(key)
-            self._foreign_since.pop(key, None)
+            self._forget_copy(key)
 
     def on_promotion_initiated(self, key: OffloadKey, req_id: str) -> None:
         self._reader[key] = req_id
@@ -338,6 +237,8 @@ class CPUMask:
                 waiters.discard(reader)
             if key not in successful:
                 continue
+            self._copy_reader[key] = reader
+            self._unclaimed.add(key)
             if waiters and key not in self._group:
                 chunk = primary._policy.get(key)
                 if chunk is not None and chunk.is_ready:
@@ -347,14 +248,21 @@ class CPUMask:
                     # One reference held for the group until every member
                     # has loaded the chunk (or ended).
                     primary.prepare_read([key], transfer_job.req_context)
-                    self._group[key] = _Group(
-                        members, reader, now, transfer_job.req_context
-                    )
+                    self._group[key] = _Group(members, now, transfer_job.req_context)
                     for r in members:
                         self._req_groups.setdefault(r, set()).add(key)
-            self._promoted_keys.add(key)
-            if reader_alive:
-                self._set_owner(key, reader)
+
+    def on_store_job_created(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            self._storing[key] = self._storing.get(key, 0) + 1
+
+    def on_store_job_finished(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            n = self._storing.get(key, 0) - 1
+            if n > 0:
+                self._storing[key] = n
+            else:
+                self._storing.pop(key, None)
 
     def on_store_succeeded(
         self, tier: "SecondaryTierManager", transfer_job: TransferJob
@@ -451,35 +359,23 @@ class CPUMask:
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
-        for key in self._owned_by_req.pop(req_id, ()):
-            if self._owner.get(key) == req_id:
-                del self._owner[key]
         for key in self._req_waiting.pop(req_id, ()):
             waiters = self._waiters.get(key)
             if waiters is not None:
                 waiters.discard(req_id)
         for key in list(self._req_groups.get(req_id, ())):
             self._member_done(key, req_id)
-
         self._hit_source.pop(req_id, None)
-        self._pending_seen.pop(req_id, None)
-        delay = self._req_delay.pop(req_id, None)
-        pending = self._pending_since.pop(req_id, None)
-        if delay is not None:
-            if pending:
-                now = time.monotonic()
-                delay = max(delay, max(now - t0 for t0 in pending.values()))
-            self._count(TieringOffloadingMetrics.MASK_DELAY_SECONDS, delay)
 
     def reset(self) -> None:
         """Primary tier is being reset: every chunk and hold goes away."""
-        self._promoted_keys.clear()
-        self._owner.clear()
-        self._owned_by_req.clear()
+        self._copy_reader.clear()
+        self._unclaimed.clear()
+        self._ownerless_taker.clear()
+        self._storing.clear()
         self._reader.clear()
         self._waiters.clear()
         self._req_waiting.clear()
         self._group.clear()
         self._req_groups.clear()
-        self._foreign_since.clear()
         self._hit_source.clear()

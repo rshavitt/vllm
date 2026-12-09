@@ -63,11 +63,7 @@ class TieringOffloadingMetrics:
     BACKPRESSURE_BLOCKS_DROPPED = "vllm:kv_offload_tiering_backpressure_blocks_dropped"
     # CPU mask (staging-only primary tier), see tiering/cpu_mask.py.
     MASK_SERVED_CHUNKS = "vllm:kv_offload_tiering_mask_served_chunks"
-    MASK_PENDING_CHUNKS = "vllm:kv_offload_tiering_mask_pending_chunks"
-    MASK_DELAYED_REQUESTS = "vllm:kv_offload_tiering_mask_delayed_requests"
-    MASK_DELAY_SECONDS = "vllm:kv_offload_tiering_mask_delay_seconds"
     MASK_ORPHANS_DROPPED = "vllm:kv_offload_tiering_mask_orphans_dropped"
-    MASK_STEALS = "vllm:kv_offload_tiering_mask_steals"
     MASK_HOLDS_EXPIRED = "vllm:kv_offload_tiering_mask_holds_expired"
 
 
