@@ -152,6 +152,11 @@ class ScheduleEndContext(NamedTuple):
     # Request IDs whose prefill was observed to end (first output token
     # produced) since the previous schedule end.
     prefill_done_req_ids: Collection[str] = ()
+    # All prefill chunks still to compute after this step (the waiting work
+    # above plus the unscheduled rest of running prefills), fractional.
+    num_pending_prefill_chunks: float = 0.0
+    # Prefill chunks scheduled this step (decode tokens excluded), fractional.
+    num_prefilled_chunks: float = 0.0
 
 
 class LoadStoreSpec:

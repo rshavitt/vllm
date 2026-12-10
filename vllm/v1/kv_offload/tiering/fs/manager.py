@@ -17,7 +17,6 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import functools
 import json
 import os
-import threading
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar
 
@@ -156,21 +155,22 @@ class FileSystemTierManager(SecondaryTierManager):
         enable_queue_balancing: Route each request to the load or the prefill
             path: forced prefill when (prefill queue + the request's miss
             chunks) / (prefill queue + miss + load queue + its hit chunks) <
-            prefill_percent / 100, load otherwise. Every
-            balance_update_interval_s prefill_percent moves one step toward
-            the path with the lower mean time-to-prefill-end (see
-            queue_balance.py).
+            prefill_percent / 100, load otherwise. prefill_percent moves one
+            step toward the path whose queue drains faster: each routing
+            decision samples the time until the work queued ahead of it on
+            each path has completed (see queue_balance.py).
         prefill_percent_init: Initial target share (%) of queued chunks that
             should be waiting for prefill.
-        balance_update_interval_s: Sample window length; the window is
-            cleared and prefill_percent updated once per interval.
-        balance_min_samples: Minimum samples (forced + load) in a window to
-            update.
+        balance_update_interval_s: Minimum time between two evaluations of
+            prefill_percent (one log line each). Samples are not cleared on
+            this timer; they accumulate until a decision is made.
+        balance_min_samples: Minimum drain-time samples per path, routed
+            after the last change of prefill_percent, needed to update.
         prefill_percent_step: prefill_percent change per update, in points.
         prefill_percent_min: Lower bound of prefill_percent.
         prefill_percent_max: Upper bound of prefill_percent.
-        balance_deadband: No update while |T_prefill - T_load| <=
-            balance_deadband * T_load.
+        balance_deadband: No update while |D_prefill - D_load| <=
+            balance_deadband * D_load (mean drain times).
 
         """
         super().__init__(
@@ -239,12 +239,6 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
-        # Chunks of submitted load jobs that no pool thread has started yet:
-        # the balancer's load queue. Updated from the scheduler thread (submit)
-        # and pool threads (start), read from the lookup thread.
-        self._queued_load_chunks = 0
-        self._queued_load_lock = threading.Lock()
-
         self._balancer: QueueBalancer | None = (
             QueueBalancer(
                 percent_init=prefill_percent_init,
@@ -254,7 +248,6 @@ class FileSystemTierManager(SecondaryTierManager):
                 percent_min=prefill_percent_min,
                 percent_max=prefill_percent_max,
                 deadband=balance_deadband,
-                load_queue_fn=self.num_queued_load_chunks,
             )
             if enable_queue_balancing
             else None
@@ -307,12 +300,12 @@ class FileSystemTierManager(SecondaryTierManager):
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         num_chunks = len(keys)
-        with self._queued_load_lock:
-            self._queued_load_chunks += num_chunks
+        balancer = self._balancer
+        if balancer is not None:
+            # The balancer's load queue: submitted, not yet completed chunks.
+            balancer.on_load_submitted(num_chunks)
 
         def load_task() -> None:
-            with self._queued_load_lock:
-                self._queued_load_chunks -= num_chunks
             try:
                 batch_load_block(
                     paths,
@@ -338,6 +331,9 @@ class FileSystemTierManager(SecondaryTierManager):
                     exc,
                 )
                 raise
+            finally:
+                if balancer is not None:
+                    balancer.on_load_done(num_chunks)
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
@@ -411,15 +407,19 @@ class FileSystemTierManager(SecondaryTierManager):
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         if self._balancer is not None:
-            self._balancer.set_prefill_queue(context.num_waiting_prefill_chunks)
-            for req_id in context.prefill_done_req_ids:
-                self._balancer.on_prefill_done(req_id)
+            self._balancer.on_schedule_step(
+                context.num_waiting_prefill_chunks,
+                context.num_pending_prefill_chunks,
+                context.num_prefilled_chunks,
+            )
         self._lookup_manager.flush()
 
     def num_queued_load_chunks(self) -> int:
-        """Chunks of submitted load jobs not yet started by a pool thread."""
-        with self._queued_load_lock:
-            return self._queued_load_chunks
+        """Chunks of submitted load jobs not yet completed (queued or being
+        read); 0 without queue balancing."""
+        if self._balancer is None:
+            return 0
+        return self._balancer.load_queue()
 
     @override
     def shutdown(self) -> None:
